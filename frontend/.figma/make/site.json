@@ -1,0 +1,10 @@
+{
+  "description": "Search CCTV footage by appearance or attributes, review person visits and dwell times, and analyze video activity to support faster security investigations.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

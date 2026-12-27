@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+/HSIAT/
+
+# Node and build output
+**/node_modules/
+**/dist/
+**/build/
+**/.vite/
+*.tsbuildinfo
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Runtime data and downloaded models
+/storage/
+/video/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Logs and OS files
+*.log
+Thumbs.db
+.DS_Store

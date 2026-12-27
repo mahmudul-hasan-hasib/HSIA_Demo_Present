@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Boolean,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    event,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+
+from config import DB_PATH
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class VideoJob(Base):
+    __tablename__ = "video_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, default=0)
+    model_name: Mapped[str] = mapped_column(String(64), default="yolo26m.pt")
+    conf_threshold: Mapped[float] = mapped_column(Float, default=0.45)
+    reid_threshold: Mapped[float] = mapped_column(Float, default=0.75)
+    status: Mapped[str] = mapped_column(String(32), default="queued")
+    stage: Mapped[str] = mapped_column(String(120), default="Queued")
+    progress_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    detected_count: Mapped[int] = mapped_column(Integer, default=0)
+    visit_count: Mapped[int] = mapped_column(Integer, default=0)
+    fps: Mapped[float] = mapped_column(Float, default=0.0)
+    frame_count: Mapped[int] = mapped_column(Integer, default=0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    device: Mapped[str] = mapped_column(String(32), default="")
+    reid_backend: Mapped[str] = mapped_column(String(64), default="")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+    people: Mapped[list["GlobalPerson"]] = relationship(
+        back_populates="video", cascade="all, delete-orphan"
+    )
+    segments: Mapped[list["VisitSegment"]] = relationship(
+        back_populates="video", cascade="all, delete-orphan"
+    )
+
+
+class GlobalPerson(Base):
+    __tablename__ = "global_people"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    video_id: Mapped[str] = mapped_column(ForeignKey("video_jobs.id"), index=True)
+    best_crop_path: Mapped[str] = mapped_column(String(255), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    total_visits: Mapped[int] = mapped_column(Integer, default=0)
+    total_dwell_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    first_seen_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    last_seen_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    longest_stay_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    morning: Mapped[bool] = mapped_column(Boolean, default=False)
+    mean_similarity: Mapped[float] = mapped_column(Float, default=1.0)
+
+    video: Mapped[VideoJob] = relationship(back_populates="people")
+    visits: Mapped[list["VisitSegment"]] = relationship(
+        back_populates="person", order_by="VisitSegment.entry_sec"
+    )
+
+
+class VisitSegment(Base):
+    __tablename__ = "visit_segments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    video_id: Mapped[str] = mapped_column(ForeignKey("video_jobs.id"), index=True)
+    global_person_id: Mapped[int | None] = mapped_column(
+        ForeignKey("global_people.id"), nullable=True, index=True
+    )
+    raw_track_id: Mapped[int] = mapped_column(Integer, default=0)
+    entry_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    exit_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    entry_frame: Mapped[int] = mapped_column(Integer, default=0)
+    exit_frame: Mapped[int] = mapped_column(Integer, default=0)
+    bbox_timeline: Mapped[str] = mapped_column(Text, default="[]")
+    best_crop_path: Mapped[str] = mapped_column(String(255), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+
+    video: Mapped[VideoJob] = relationship(back_populates="segments")
+    person: Mapped[GlobalPerson | None] = relationship(back_populates="visits")
+
+
+engine = create_engine(
+    f"sqlite:///{DB_PATH}",
+    connect_args={"check_same_thread": False},
+    future=True,
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+
+
+@event.listens_for(engine, "connect")
+def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.close()
+
+
+def init_db() -> None:
+    Base.metadata.create_all(bind=engine)

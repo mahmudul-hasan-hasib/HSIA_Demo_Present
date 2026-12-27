@@ -1,0 +1,14 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+SQLAlchemy>=2.0,<3
+pydantic>=2.7
+numpy>=1.26,<3
+opencv-python>=4.10
+Pillow>=10.4
+torch>=2.3
+torchvision>=0.19
+ultralytics>=8.4.0
+boxmot>=26.0
+faiss-cpu>=1.8
+open_clip_torch>=2.31

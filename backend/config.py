@@ -1,0 +1,44 @@
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+STORAGE_DIR = ROOT_DIR / "storage"
+UPLOADS_DIR = STORAGE_DIR / "uploads"
+CROPS_DIR = STORAGE_DIR / "crops"
+INDEXES_DIR = STORAGE_DIR / "faiss_indexes"
+MODELS_DIR = STORAGE_DIR / "models"
+DB_PATH = STORAGE_DIR / "db.sqlite"
+
+for directory in (UPLOADS_DIR, CROPS_DIR, INDEXES_DIR, MODELS_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+ALLOWED_EXTENSIONS = {".mp4", ".mkv", ".avi"}
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+MODEL_CHOICES = {
+    "yolo26n.pt": "YOLO26-Nano (Fast)",
+    "yolo26s.pt": "YOLO26-Small",
+    "yolo26m.pt": "YOLO26-Medium (Recommended)",
+}
+DEFAULT_MODEL = "yolo26m.pt"
+DEFAULT_CONF = 0.45
+DEFAULT_REID_THRESHOLD = 0.75
+
+CAPTURE_START_HOUR = 8
+CAMERA_LABEL = "CAM-04"
+TRACKER_CONFIG = "botsort_reid.yaml"
+DETECTOR_NMS_IOU = 0.45
+DETECTOR_MAX_DET = 20
+MAX_GAP_FRAMES = 150
+MIN_SEGMENT_DURATION_SEC = 1.0
+OCCLUSION_GAP_SEC = 5.0
+FRAME_MATCH_WINDOW = 10
+MIN_CROP_SIDE = 16
+CROP_SIZE = (128, 256)
+BBOX_EMA_ALPHA = 0.35
+BBOX_JUMP_THRESHOLD = 0.25
+BEST_SHOT_INTERVAL_FRAMES = 15
+REID_GALLERY_WINDOW_SEC = 60.0
+REID_GALLERY_THRESHOLD = 0.55
+REID_GALLERY_MAX_SIZE = 64
+PERSON_TOP_K_EMBEDDINGS = 5
+TRACK_SAMPLE_HZ = 5.0
