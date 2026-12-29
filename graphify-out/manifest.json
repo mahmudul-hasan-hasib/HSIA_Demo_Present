@@ -1,0 +1,234 @@
+{
+  "backend/botsort_reid.yaml": {
+    "mtime": 1798352561.2423067,
+    "seen": 1798449981.8101823,
+    "ast_hash": "3966110fe16dfb75457f800e166d5951",
+    "semantic_hash": "3966110fe16dfb75457f800e166d5951",
+    "ast_empty": true
+  },
+  "backend/config.py": {
+    "mtime": 1798449715.8405726,
+    "seen": 1798449981.8101916,
+    "ast_hash": "025a6b3e6112b4f5bee47a12de58c85a",
+    "semantic_hash": "025a6b3e6112b4f5bee47a12de58c85a"
+  },
+  "backend/database.py": {
+    "mtime": 1798439682.622729,
+    "seen": 1798449981.8105652,
+    "ast_hash": "443467fbc782494967dac97041fdceb3",
+    "semantic_hash": "443467fbc782494967dac97041fdceb3"
+  },
+  "backend/main.py": {
+    "mtime": 1798519099.2795866,
+    "seen": 1798543271.4293036,
+    "ast_hash": "1fdd0d4705cebd8c347066997ae92b90",
+    "semantic_hash": "1fdd0d4705cebd8c347066997ae92b90"
+  },
+  "backend/migrate_db.py": {
+    "mtime": 1798434771.0071237,
+    "seen": 1798449981.8107576,
+    "ast_hash": "afb8e80de8f20f0a9e27255d8d2b75c8",
+    "semantic_hash": "afb8e80de8f20f0a9e27255d8d2b75c8"
+  },
+  "backend/pipeline.py": {
+    "mtime": 1798434936.480617,
+    "seen": 1798449981.8108308,
+    "ast_hash": "ec81df72e75d37f6e4766cac1e324a3c",
+    "semantic_hash": "ec81df72e75d37f6e4766cac1e324a3c"
+  },
+  "backend/test_video_formats.py": {
+    "mtime": 1798449715.8227544,
+    "seen": 1798449981.810896,
+    "ast_hash": "10dca85ec58c059e2ce9b1e89f3a8bb3",
+    "semantic_hash": "10dca85ec58c059e2ce9b1e89f3a8bb3"
+  },
+  "backend/tracking.py": {
+    "mtime": 1798352593.1616309,
+    "seen": 1798449981.8109603,
+    "ast_hash": "37e3afcdcb1b4039db71eb85603cc38a",
+    "semantic_hash": "37e3afcdcb1b4039db71eb85603cc38a"
+  },
+  "backend/video_formats.py": {
+    "mtime": 1798450214.5637693,
+    "seen": 1798543271.4295492,
+    "ast_hash": "5acfd2bbb27e4ed1d3d3537dc8620956",
+    "semantic_hash": "5acfd2bbb27e4ed1d3d3537dc8620956"
+  },
+  "frontend/.figma/make/analyze-routes": {
+    "mtime": 1798284329.9134228,
+    "seen": 1798449981.8110964,
+    "ast_hash": "d408a5d15cc549d950d9c85aa8e6733b",
+    "semantic_hash": "d408a5d15cc549d950d9c85aa8e6733b"
+  },
+  "frontend/.figma/make/deploy": {
+    "mtime": 1798284329.9164274,
+    "seen": 1798449981.8112018,
+    "ast_hash": "83ee566420dd252ed3f89323c4a65854",
+    "semantic_hash": "83ee566420dd252ed3f89323c4a65854"
+  },
+  "frontend/.figma/make/deploy-preview": {
+    "mtime": 1798284329.9184272,
+    "seen": 1798449981.8112724,
+    "ast_hash": "fdc0963cde1d657cef0c0466c295a006",
+    "semantic_hash": "fdc0963cde1d657cef0c0466c295a006"
+  },
+  "frontend/.figma/make/deploy.json": {
+    "mtime": 1798284329.922978,
+    "seen": 1798449981.8113413,
+    "ast_hash": "ab0dece21124ccb761b24f1ebff20fc2",
+    "semantic_hash": "ab0dece21124ccb761b24f1ebff20fc2",
+    "ast_empty": true
+  },
+  "frontend/.figma/make/dev": {
+    "mtime": 1798284329.9264808,
+    "seen": 1798449981.8113437,
+    "ast_hash": "a5b7c2a9b3a999bfe8576e021e0f16b3",
+    "semantic_hash": "a5b7c2a9b3a999bfe8576e021e0f16b3"
+  },
+  "frontend/.figma/make/dev.json": {
+    "mtime": 1798284329.930484,
+    "seen": 1798449981.8114104,
+    "ast_hash": "f1cada4b085cde0d45088fb3720bf808",
+    "semantic_hash": "f1cada4b085cde0d45088fb3720bf808",
+    "ast_empty": true
+  },
+  "frontend/.figma/make/format": {
+    "mtime": 1798284329.9334848,
+    "seen": 1798449981.8114119,
+    "ast_hash": "c5130615e938cf0b5fb51e190b3f212f",
+    "semantic_hash": "c5130615e938cf0b5fb51e190b3f212f"
+  },
+  "frontend/.figma/make/install": {
+    "mtime": 1798284329.9359918,
+    "seen": 1798449981.811476,
+    "ast_hash": "fb3cb807fb882cb065ee02b8874f759c",
+    "semantic_hash": "fb3cb807fb882cb065ee02b8874f759c"
+  },
+  "frontend/.figma/make/langserver": {
+    "mtime": 1798284329.9389908,
+    "seen": 1798449981.811542,
+    "ast_hash": "09d73139e9a9873fe47d02fb6e66d19e",
+    "semantic_hash": "09d73139e9a9873fe47d02fb6e66d19e"
+  },
+  "frontend/.figma/make/site.json": {
+    "mtime": 1798519099.0195749,
+    "seen": 1798543271.4301646,
+    "ast_hash": "e14f4754b8bac17ef82d33f6b221688c",
+    "semantic_hash": "e14f4754b8bac17ef82d33f6b221688c"
+  },
+  "frontend/.vscode/settings.json": {
+    "mtime": 1798285552.2829118,
+    "seen": 1798449981.8116086,
+    "ast_hash": "a5586fe2a636a2f4d26ea30d82a3e72f",
+    "semantic_hash": "a5586fe2a636a2f4d26ea30d82a3e72f",
+    "ast_empty": true
+  },
+  "frontend/package.json": {
+    "mtime": 1798284329.9865556,
+    "seen": 1798449981.8116097,
+    "ast_hash": "c98d100f7985c38e2452487e2b9c931a",
+    "semantic_hash": "c98d100f7985c38e2452487e2b9c931a"
+  },
+  "frontend/src/App.tsx": {
+    "mtime": 1798542772.6231675,
+    "seen": 1798543271.4302921,
+    "ast_hash": "959050fcc4f3968144613df3dc1d802f",
+    "semantic_hash": "959050fcc4f3968144613df3dc1d802f"
+  },
+  "frontend/src/api.ts": {
+    "mtime": 1798437957.6943595,
+    "seen": 1798449981.8117397,
+    "ast_hash": "68bc2627aaa5a793a3c9a6b79250128a",
+    "semantic_hash": "68bc2627aaa5a793a3c9a6b79250128a"
+  },
+  "frontend/src/components/BoxOverlayCanvas.tsx": {
+    "mtime": 1798519094.1282964,
+    "seen": 1798543271.4303565,
+    "ast_hash": "8a1dc24a3902f35f4a71ebebdb617574",
+    "semantic_hash": "8a1dc24a3902f35f4a71ebebdb617574"
+  },
+  "frontend/src/hooks/useVideoData.ts": {
+    "mtime": 1798439596.8608904,
+    "seen": 1798449981.8119972,
+    "ast_hash": "1cf065ad1f7ba7162088c1597683cd98",
+    "semantic_hash": "1cf065ad1f7ba7162088c1597683cd98"
+  },
+  "frontend/src/index.css": {
+    "mtime": 1798519098.959354,
+    "seen": 1798543271.4304242,
+    "ast_hash": "ea0f0d3b0201d6f80cd1d9e3abb32455",
+    "semantic_hash": "ea0f0d3b0201d6f80cd1d9e3abb32455"
+  },
+  "frontend/src/main.tsx": {
+    "mtime": 1798519099.1112595,
+    "seen": 1798543271.4304264,
+    "ast_hash": "4f75495f587170de64e881f4bb725398",
+    "semantic_hash": "4f75495f587170de64e881f4bb725398"
+  },
+  "frontend/src/state/activeVideo.ts": {
+    "mtime": 1798361499.275513,
+    "seen": 1798449981.8121789,
+    "ast_hash": "cb731de5c7fe9cdbfac0020f8badb149",
+    "semantic_hash": "cb731de5c7fe9cdbfac0020f8badb149"
+  },
+  "frontend/src/vite-env.d.ts": {
+    "mtime": 1798284330.0421534,
+    "seen": 1798449981.812255,
+    "ast_hash": "0352474ba2918efe13895edbc3780d94",
+    "semantic_hash": "0352474ba2918efe13895edbc3780d94"
+  },
+  "frontend/tsconfig.json": {
+    "mtime": 1798284330.046661,
+    "seen": 1798449981.8123233,
+    "ast_hash": "9979f86eb1edff02c5b32dbbe03ad3a2",
+    "semantic_hash": "9979f86eb1edff02c5b32dbbe03ad3a2"
+  },
+  "frontend/vite.config.ts": {
+    "mtime": 1798519099.2280602,
+    "seen": 1798543271.43065,
+    "ast_hash": "0451dcc975c46a09fd005e0952a67ad3",
+    "semantic_hash": "0451dcc975c46a09fd005e0952a67ad3"
+  },
+  "AGENTS.md": {
+    "mtime": 1798284329.9714506,
+    "seen": 1798543271.430652,
+    "ast_hash": "afcb9d64571d3c2790857e908097f7b4",
+    "semantic_hash": "afcb9d64571d3c2790857e908097f7b4"
+  },
+  "README.md": {
+    "mtime": 1798449715.925015,
+    "seen": 1798543271.430653,
+    "ast_hash": "a8ccd1e01b020bd9faafb3d7c3c1bbca",
+    "semantic_hash": "a8ccd1e01b020bd9faafb3d7c3c1bbca"
+  },
+  "backend/requirements.txt": {
+    "mtime": 1798286550.9723434,
+    "seen": 1798543271.4306545,
+    "ast_hash": "898e58165c985cee23f07cc32aa463bb",
+    "semantic_hash": "898e58165c985cee23f07cc32aa463bb"
+  },
+  "frontend/.figma/README.md": {
+    "mtime": 1798284329.9048347,
+    "seen": 1798543271.4306555,
+    "ast_hash": "b293127cd8221eead290b7663e74235a",
+    "semantic_hash": "b293127cd8221eead290b7663e74235a"
+  },
+  "frontend/AGENTS.md": {
+    "mtime": 1798284329.9714506,
+    "seen": 1798543271.4306564,
+    "ast_hash": "afcb9d64571d3c2790857e908097f7b4",
+    "semantic_hash": "afcb9d64571d3c2790857e908097f7b4"
+  },
+  "frontend/CLAUDE.md": {
+    "mtime": 1798284329.974959,
+    "seen": 1798543271.4306576,
+    "ast_hash": "5c27369b226fcf2be8a6cfe52224e767",
+    "semantic_hash": "5c27369b226fcf2be8a6cfe52224e767"
+  },
+  "frontend/index.html": {
+    "mtime": 1798519260.1774828,
+    "seen": 1798543271.4306586,
+    "ast_hash": "7018443ae41600175e64be10300bc411",
+    "semantic_hash": "7018443ae41600175e64be10300bc411"
+  }
+}

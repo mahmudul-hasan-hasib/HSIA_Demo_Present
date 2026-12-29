@@ -1,11 +1,43 @@
-import { defineConfig, type HtmlTagDescriptor, type Plugin } from 'vite'
+import { defineConfig, type HtmlTagDescriptor, type Plugin, type ProxyOptions } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { ServerResponse } from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import siteConfiguration from './.figma/make/site.json'
 
+const API_PROXY_TIMEOUT_MS = 300_000
+
+function apiProxy(): ProxyOptions {
+  return {
+    target: process.env.VIGIL_API_TARGET || 'http://127.0.0.1:8000',
+    changeOrigin: true,
+    timeout: API_PROXY_TIMEOUT_MS,
+    proxyTimeout: API_PROXY_TIMEOUT_MS,
+    configure(proxy) {
+      proxy.on('error', (_error, _request, response) => {
+        if (response instanceof ServerResponse) {
+          if (!response.headersSent) {
+            response.writeHead(502, {
+              'Cache-Control': 'no-store',
+              'Content-Type': 'application/json; charset=utf-8',
+            })
+            response.end(JSON.stringify({
+              code: 'UPSTREAM_UNAVAILABLE',
+              detail: 'The Regnox API is unavailable. Check that the backend is running on port 8000.',
+              status_code: 502,
+            }))
+          } else {
+            response.destroy()
+          }
+          return
+        }
+        response.destroy()
+      })
+    },
+  }
+}
 
 // Vite config — https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
@@ -40,6 +72,10 @@ react(),
       host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',
       port: parseInt(process.env.PORT || '8443'),
       strictPort: true,
+      proxy: {
+        '/api': apiProxy(),
+        '/media': apiProxy(),
+      },
       // Tool files are separate from application source and must not trigger preview updates.
       watch: {
         ignored: ['**/.figma/**'],
@@ -48,6 +84,10 @@ react(),
     preview: {
       host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',
       port: parseInt(process.env.PORT || '8443'),
+      proxy: {
+        '/api': apiProxy(),
+        '/media': apiProxy(),
+      },
     },
   }
 })

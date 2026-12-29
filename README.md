@@ -4,10 +4,10 @@ VigilAI is a local CCTV video analytics application for reviewing uploaded foota
 
 ## Features
 
-- Upload MP4, MKV, or AVI footage and monitor processing status.
+- Upload FFmpeg-readable video formats, including MP4, MKV, AVI, MOV, and WebM, and monitor processing status.
 - Review detected people, visits, bounding boxes, and dwell-time summaries.
 - Search an indexed video using a reference image or a text description.
-- Browse annotated video and person crops in the web interface.
+- Watch browser-compatible video with live detection overlays while indexing, then browse person crops in the web interface.
 
 Search and re-identification results are similarity matches within a processed video; they are not verified real-world identities.
 
@@ -21,24 +21,39 @@ Search and re-identification results are similarity matches within a processed v
 | Video and vision | OpenCV, PyTorch, Ultralytics YOLO, BoT-SORT tracking, OSNet re-identification |
 | Embeddings and search | OpenCLIP and FAISS |
 
+FFmpeg with the `libx264` and AAC encoders must be installed and available on `PATH`. Uploaded videos are normalized to H.264/AAC MP4 for browser playback and analysis. Set `FFMPEG_BIN` if FFmpeg is installed at a non-default path.
+
 The backend creates its local database and storage directories under `storage/`. Uploaded videos, generated crops, indexes, model files, and database files are runtime data and should not be committed to source control.
 
 ## Run locally on Windows
 
 ### Backend
 
-Use a Python version supported by the packages in `backend/requirements.txt`. In PowerShell:
+Run Uvicorn as a single, non-reloading worker while video inference is active. In PowerShell:
 
 ```powershell
 cd E:\HSIAT\backend
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+..\HSIAT\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-The API listens on `http://127.0.0.1:8000`. Check `http://127.0.0.1:8000/api/health` for backend status and `http://127.0.0.1:8000/docs` for interactive API documentation. GPU use depends on a compatible PyTorch/CUDA installation; processing can also run on CPU.
+This avoids reload-triggered request drops and serializes heavy inference in one process. If the bundled `HSIAT` environment is unavailable, create a supported environment from `backend` and use its Python executable for the same Uvicorn command:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+The API listens on `http://127.0.0.1:8000`; check `/api/health` and `/docs` for backend status and interactive API documentation. GPU use depends on a compatible PyTorch/CUDA installation; processing can also run on CPU.
+
+For a database created before per-video person numbering was added, stop Uvicorn and run the migration once from `backend`:
+
+```powershell
+..\HSIAT\Scripts\python.exe migrate_db.py
+```
+
+The migration writes a backup under `storage/backups/`. Fresh databases use the current schema automatically.
 
 ### Frontend
 
@@ -47,14 +62,12 @@ In a separate PowerShell terminal:
 ```powershell
 cd E:\HSIAT\frontend
 npm install
-npm run dev
+npm run dev -- --host 127.0.0.1
 ```
 
-Open the URL printed by Vite. The frontend defaults to the API at `http://localhost:8000`. To use another API URL, set `VITE_API_BASE` in a local frontend environment file, for example:
+Open `http://127.0.0.1:8443/`. API and media requests use the Vite proxy to reach `http://127.0.0.1:8000`; proxy timeouts are five minutes and upstream failures return JSON. To target a different backend, set `VIGIL_API_TARGET` before starting Vite. `VITE_API_BASE` can optionally override the same-origin proxy with a direct API URL.
 
-```dotenv
-VITE_API_BASE=http://127.0.0.1:8000
-```
+Every uploaded job is listed separately in Projects, including uploads that share a name and file size.
 
 ## API overview
 

@@ -4,23 +4,109 @@
 @theme {
   --font-sans: 'Inter', sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
-  --color-canvas: #0b0f19;
-  --color-panel: #111827;
-  --color-edge: #233043;
-  --color-muted: #a0aec3;
-  --color-signal: #22d3ee;
+  --color-canvas: var(--regnox-canvas);
+  --color-panel: var(--regnox-panel);
+  --color-edge: var(--regnox-edge);
+  --color-muted: var(--regnox-muted);
+  --color-signal: var(--regnox-signal);
+  --color-foreground: var(--regnox-foreground);
+  --color-sidebar: var(--regnox-sidebar);
+  --color-sidebar-panel: var(--regnox-sidebar-panel);
+  --color-header: var(--regnox-header);
+  --color-field: var(--regnox-field);
+  --color-thumb: var(--regnox-thumb);
+  --color-video: var(--regnox-video);
+  --color-timeline: var(--regnox-timeline);
+  --color-result: var(--regnox-result);
+  --color-upload-edge: var(--regnox-upload-edge);
+  --color-action: var(--regnox-action);
+  --color-action-foreground: var(--regnox-action-foreground);
+  --color-action-hover: var(--regnox-action-hover);
+}
+
+:root {
+  color-scheme: dark;
+  --regnox-color-scheme: dark;
+  --regnox-canvas: #0b0f19;
+  --regnox-panel: #111827;
+  --regnox-edge: #233043;
+  --regnox-muted: #a0aec3;
+  --regnox-signal: #22d3ee;
+  --regnox-foreground: #f1f5f9;
+  --regnox-sidebar: #0e1420;
+  --regnox-sidebar-panel: #111a28;
+  --regnox-header: #0d1320;
+  --regnox-field: #0b1220;
+  --regnox-thumb: #253546;
+  --regnox-video: #202c37;
+  --regnox-timeline: #2a3648;
+  --regnox-result: #0d1523;
+  --regnox-upload-edge: #40536b;
+  --regnox-action: #22d3ee;
+  --regnox-action-foreground: #07151e;
+  --regnox-action-hover: #a5f3fc;
+}
+
+:root[data-theme='day'] {
+  color-scheme: light;
+  --regnox-color-scheme: light;
+  --regnox-canvas: #f1f5f9;
+  --regnox-panel: #ffffff;
+  --regnox-edge: #dbe3ec;
+  --regnox-muted: #64748b;
+  --regnox-signal: #0e7490;
+  --regnox-foreground: #1e293b;
+  --regnox-sidebar: #f8fafc;
+  --regnox-sidebar-panel: #ffffff;
+  --regnox-header: #ffffff;
+  --regnox-field: #ffffff;
+  --regnox-thumb: #e2e8f0;
+  --regnox-video: #e2e8f0;
+  --regnox-timeline: #cbd5e1;
+  --regnox-result: #ffffff;
+  --regnox-upload-edge: #cbd5e1;
+  --regnox-action: #0e7490;
+  --regnox-action-foreground: #ffffff;
+  --regnox-action-hover: #155e75;
+  --color-slate-100: #1e293b;
+  --color-slate-200: #334155;
+  --color-slate-500: #94a3b8;
+  --color-slate-600: #cbd5e1;
+  --color-slate-700: #e2e8f0;
+  --color-cyan-200: #155e75;
+  --color-cyan-400: #0e7490;
+  --color-emerald-300: #047857;
+  --color-amber-300: #a16207;
+  --color-rose-100: #881337;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+}
+
+html[data-theme='day'] .text-white,
+html[data-theme='day'] [class~='hover:text-white']:hover {
+  color: var(--regnox-foreground);
+}
+
+html[data-theme='day'] [class~='bg-white/8'],
+html[data-theme='day'] [class~='hover:bg-white/8']:hover,
+html[data-theme='day'] [class~='hover:bg-white/5']:hover {
+  background-color: rgb(15 23 42 / 5%);
 }
 
 @layer base {
   html {
-    color-scheme: dark;
+    color-scheme: var(--regnox-color-scheme);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  body { @apply bg-canvas text-slate-100 font-sans text-sm; }
+  body { @apply bg-canvas text-foreground font-sans text-sm; }
+  body,
+  body * {
+    transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+  }
   button:not(:disabled), select { cursor: pointer; }
-  input[type='range'] { accent-color: #22d3ee; }
+  input[type='range'] { accent-color: var(--regnox-signal); }
 
   :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
     outline: 2px solid currentColor;

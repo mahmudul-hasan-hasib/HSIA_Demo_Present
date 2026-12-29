@@ -4,6 +4,14 @@
     <!-- figma:head-start -->
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="application-name" content="Regnox" />
+    <script>
+      try {
+        document.documentElement.dataset.theme = localStorage.getItem('regnox.theme') === 'day' ? 'day' : 'night'
+      } catch {
+        document.documentElement.dataset.theme = 'night'
+      }
+    </script>
     <title><!-- figma:title --></title>
     <!-- figma:head-end -->
   </head>

@@ -1,6 +1,5 @@
 export const API_BASE =
-  (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") ??
-  "http://localhost:8000"
+  ((import.meta.env.VITE_API_BASE as string | undefined)?.trim() ?? "").replace(/\/$/, "")
 
 export type Visit = {
   visit_id: number
@@ -22,6 +21,8 @@ export type Visit = {
 
 export type Person = {
   id: number
+  display_number?: number
+  person_index?: number
   label: string
   crop_url: string
   description: string
@@ -45,6 +46,7 @@ export type Kpis = {
 
 export type VideoJob = {
   id: string
+  active_video_id?: string
   filename: string
   original_name: string
   video_url: string
@@ -138,26 +140,36 @@ export function mediaUrl(path: string): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, init)
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}${path}`, init)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err
+    throw new Error("Backend unavailable. Make sure the API server is running on port 8000.")
+  }
   if (!response.ok) {
     let detail = `Request failed (${response.status})`
     try {
       const body = await response.json()
       if (typeof body.detail === "string") detail = body.detail
+      else if (body?.detail) detail = JSON.stringify(body.detail)
     } catch {
       // keep status message
+    }
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      detail = `Backend unavailable (${response.status}). ${detail}`
     }
     throw new Error(detail)
   }
   return (await response.json()) as T
 }
 
-export function listVideos(): Promise<VideoJob[]> {
-  return request<VideoJob[]>("/api/videos")
+export function listVideos(signal?: AbortSignal): Promise<VideoJob[]> {
+  return request<VideoJob[]>("/api/videos", { signal })
 }
 
-export function getStatus(videoId: string): Promise<VideoJob> {
-  return request<VideoJob>(`/api/videos/${encodeURIComponent(videoId)}/status`)
+export function getStatus(videoId: string, signal?: AbortSignal): Promise<VideoJob> {
+  return request<VideoJob>(`/api/videos/${encodeURIComponent(videoId)}/status`, { signal })
 }
 
 export function uploadVideo(file: File, config: UploadConfig): Promise<VideoJob> {
@@ -169,6 +181,10 @@ export function uploadVideo(file: File, config: UploadConfig): Promise<VideoJob>
   return request<VideoJob>("/api/videos/upload", { method: "POST", body })
 }
 
+export function reprocessVideo(videoId: string): Promise<VideoJob> {
+  return request<VideoJob>(`/api/videos/${encodeURIComponent(videoId)}/reprocess`, { method: "POST" })
+}
+
 export function getPeople(
   videoId: string,
   params: {
@@ -177,9 +193,11 @@ export function getPeople(
     min_visits?: number
     search_id?: string
     morning_only?: boolean
+    include_bbox_timeline?: boolean
     limit?: number
     offset?: number
   } = {},
+  signal?: AbortSignal,
 ): Promise<{ total: number; people: Person[] }> {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
@@ -188,18 +206,59 @@ export function getPeople(
   const suffix = query.toString() ? `?${query}` : ""
   return request<{ total: number; people: Person[] }>(
     `/api/videos/${encodeURIComponent(videoId)}/people${suffix}`,
+    { signal },
   )
 }
 
-export function getFrameBoxes(
-  videoId: string,
-  frameIdx: number,
-): Promise<{ frame_idx: number; frame_sec: number; timestamp?: number; width: number; height: number; boxes: Box[] }> {
-  return request(`/api/videos/${encodeURIComponent(videoId)}/frames/${Math.max(0, frameIdx)}/boxes`)
+export type FrameBoxesPayload = {
+  frame_idx: number
+  frame_sec: number
+  timestamp?: number
+  width: number
+  height: number
+  boxes: Box[]
 }
 
-export function getTracks(videoId: string): Promise<TracksPayload> {
-  return request<TracksPayload>(`/api/videos/${encodeURIComponent(videoId)}/tracks`)
+const frameBoxCache = new Map<string, FrameBoxesPayload>()
+const FRAME_BOX_CACHE_LIMIT = 400
+let frameBoxSeq = 0
+
+export function getFrameBoxesCached(
+  videoId: string,
+  frameIdx: number,
+  signal?: AbortSignal,
+): Promise<FrameBoxesPayload> {
+  if (frameIdx < 0) return Promise.reject(new Error("frameIdx must be >= 0"))
+  const key = `${videoId}:${frameIdx}`
+  const cached = frameBoxCache.get(key)
+  if (cached) return Promise.resolve(cached)
+  const seq = ++frameBoxSeq
+  return request<FrameBoxesPayload>(
+    `/api/videos/${encodeURIComponent(videoId)}/frames/${frameIdx}/boxes`,
+    { signal },
+  ).then(data => {
+    if (signal?.aborted || frameBoxSeq !== seq) return data
+    if (frameBoxCache.size >= FRAME_BOX_CACHE_LIMIT) {
+      frameBoxCache.delete(frameBoxCache.keys().next().value as string)
+    }
+    frameBoxCache.set(key, data)
+    return data
+  })
+}
+
+export function clearFrameBoxCache(videoId?: string): void {
+  if (!videoId) {
+    frameBoxCache.clear()
+    return
+  }
+  const prefix = `${videoId}:`
+  for (const key of frameBoxCache.keys()) {
+    if (key.startsWith(prefix)) frameBoxCache.delete(key)
+  }
+}
+
+export function getTracks(videoId: string, signal?: AbortSignal): Promise<TracksPayload> {
+  return request<TracksPayload>(`/api/videos/${encodeURIComponent(videoId)}/tracks`, { signal })
 }
 
 export function searchByImage(
@@ -225,10 +284,12 @@ export function searchByText(
   query: string,
   filters: SearchFilters = {},
   topK = 20,
+  signal?: AbortSignal,
 ): Promise<{ results: SearchHit[] }> {
   return request(`/api/videos/${encodeURIComponent(videoId)}/search/text`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ query, top_k: topK, ...filters }),
+    signal,
   })
 }

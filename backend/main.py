@@ -71,7 +71,7 @@ for _directory in (UPLOADS_DIR, CROPS_DIR, INDEXES_DIR, STORAGE_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
 init_db()
-app = FastAPI(title="VigilAI CCTV Human Analytics API", version="1.0.0")
+app = FastAPI(title="Regnox CCTV Human Analytics API", version="1.0.0")
 
 
 @app.exception_handler(HTTPException)

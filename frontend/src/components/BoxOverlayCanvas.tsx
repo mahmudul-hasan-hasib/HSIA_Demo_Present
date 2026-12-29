@@ -16,6 +16,7 @@ type Props = {
   tracks: TrackSeries[]
   enabled: boolean
   selectedId: number | null
+  theme: "day" | "night"
   onVisibleChange?: (boxes: DrawableBox[]) => void
 }
 
@@ -30,41 +31,51 @@ const pad = (v: number) => String(Math.floor(v)).padStart(2, "0")
 const short = (v: number) => `${pad(Math.floor(v / 60))}:${pad(Math.floor(v) % 60)}`
 
 function lerpBox(series: TrackSeries, t: number): DrawableBox | null {
-  const frames = series.keyframes
+  const frames = Array.isArray(series?.keyframes) ? series.keyframes : []
   if (!frames.length) return null
+  const first = frames[0]
+  const last = frames[frames.length - 1]
+  if (
+    typeof first?.timestamp !== "number" ||
+    typeof last?.timestamp !== "number" ||
+    t < first.timestamp - 1.0 ||
+    t > last.timestamp + 1.0
+  ) return null
   let lo = 0
   let hi = frames.length - 1
-  if (t < frames[0].timestamp - 0.6 || t > frames[hi].timestamp + 0.6) return null
   while (lo < hi) {
     const mid = (lo + hi) >> 1
-    if (frames[mid].timestamp < t) lo = mid + 1
+    if ((frames[mid]?.timestamp ?? 0) < t) lo = mid + 1
     else hi = mid
   }
   const next = frames[lo]
   const prev = lo > 0 ? frames[lo - 1] : null
-  if (!prev) {
+  const nextBbox = Array.isArray(next?.bbox) && next.bbox.length === 4 ? next.bbox : null
+  if (!nextBbox) return null
+  if (!prev || !Array.isArray(prev.bbox) || prev.bbox.length !== 4) {
     return {
       global_id: series.global_id,
-      display_label: series.display_label,
-      visit_number: series.visit_number,
-      dwell_sec: next.dwell_sec,
-      confidence: next.confidence,
-      bbox: [...next.bbox],
+      display_label: series.display_label || `Person #${String(series.global_id ?? 0).padStart(3, "0")}`,
+      visit_number: series.visit_number ?? 1,
+      dwell_sec: Number(next.dwell_sec) || 0,
+      confidence: Number(next.confidence) || 0,
+      bbox: [nextBbox[0], nextBbox[1], nextBbox[2], nextBbox[3]],
     }
   }
-  const span = next.timestamp - prev.timestamp
-  const ratio = span > 1e-6 ? Math.max(0, Math.min(1, (t - prev.timestamp) / span)) : 0
+  const prevBbox = prev.bbox
+  const span = (Number(next.timestamp) || 0) - (Number(prev.timestamp) || 0)
+  const ratio = span > 1e-6 ? Math.max(0, Math.min(1, (t - (Number(prev.timestamp) || 0)) / span)) : 0
   return {
     global_id: series.global_id,
-    display_label: series.display_label,
-    visit_number: series.visit_number,
-    dwell_sec: prev.dwell_sec + (next.dwell_sec - prev.dwell_sec) * ratio,
-    confidence: prev.confidence + (next.confidence - prev.confidence) * ratio,
+    display_label: series.display_label || `Person #${String(series.global_id ?? 0).padStart(3, "0")}`,
+    visit_number: series.visit_number ?? 1,
+    dwell_sec: (Number(prev.dwell_sec) || 0) + ((Number(next.dwell_sec) || 0) - (Number(prev.dwell_sec) || 0)) * ratio,
+    confidence: (Number(prev.confidence) || 0) + ((Number(next.confidence) || 0) - (Number(prev.confidence) || 0)) * ratio,
     bbox: [
-      prev.bbox[0] + (next.bbox[0] - prev.bbox[0]) * ratio,
-      prev.bbox[1] + (next.bbox[1] - prev.bbox[1]) * ratio,
-      prev.bbox[2] + (next.bbox[2] - prev.bbox[2]) * ratio,
-      prev.bbox[3] + (next.bbox[3] - prev.bbox[3]) * ratio,
+      prevBbox[0] + (nextBbox[0] - prevBbox[0]) * ratio,
+      prevBbox[1] + (nextBbox[1] - prevBbox[1]) * ratio,
+      prevBbox[2] + (nextBbox[2] - prevBbox[2]) * ratio,
+      prevBbox[3] + (nextBbox[3] - prevBbox[3]) * ratio,
     ],
   }
 }
@@ -75,6 +86,7 @@ export default function BoxOverlayCanvas({
   tracks,
   enabled,
   selectedId,
+  theme,
   onVisibleChange,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -126,19 +138,21 @@ export default function BoxOverlayCanvas({
         return
       }
 
-      const vw = video.videoWidth || cw
-      const vh = video.videoHeight || ch
+      const vw = Math.max(1, video.videoWidth || cw)
+      const vh = Math.max(1, video.videoHeight || ch)
       const scale = Math.min(cw / vw, ch / vh)
       const dw = vw * scale
       const dh = vh * scale
       const ox = (cw - dw) / 2
       const oy = (ch - dh) / 2
-      const t = video.currentTime
+      const t = video.currentTime || 0
       const visible: DrawableBox[] = []
+      const seriesList = Array.isArray(tracksRef.current) ? tracksRef.current : []
+      const drawables: DrawableBox[] = seriesList
+        .map(series => lerpBox(series, t))
+        .filter((b): b is DrawableBox => b !== null)
 
-      for (const series of tracksRef.current) {
-        const box = lerpBox(series, t)
-        if (!box) continue
+      for (const box of drawables) {
         visible.push(box)
         const x = ox + box.bbox[0] / vw * dw
         const y = oy + box.bbox[1] / vh * dh
@@ -147,8 +161,9 @@ export default function BoxOverlayCanvas({
         const active = selectedRef.current === box.global_id
 
         ctx.save()
-        ctx.strokeStyle = active ? "#f59e0b" : "#22d3ee"
-        ctx.fillStyle = active ? "rgba(245, 158, 11, 0.12)" : "rgba(34, 211, 238, 0.10)"
+        const accent = theme === "day" ? "#0e7490" : "#22d3ee"
+        ctx.strokeStyle = active ? "#f59e0b" : accent
+        ctx.fillStyle = active ? "rgba(245, 158, 11, 0.12)" : theme === "day" ? "rgba(14, 116, 144, 0.12)" : "rgba(34, 211, 238, 0.10)"
         ctx.lineWidth = active ? 2.5 : 2
         if (active) {
           ctx.shadowColor = "rgba(245, 158, 11, 0.55)"
@@ -165,9 +180,9 @@ export default function BoxOverlayCanvas({
         const pillH = 18
         const pillX = Math.max(0, Math.min(cw - pillW, x))
         const pillY = y >= pillH + 2 ? y - pillH - 2 : y + 2
-        ctx.fillStyle = active ? "#f59e0b" : "#22d3ee"
+        ctx.fillStyle = active ? "#f59e0b" : accent
         ctx.fillRect(pillX, pillY, pillW, pillH)
-        ctx.fillStyle = "#07151e"
+        ctx.fillStyle = theme === "day" && !active ? "#ffffff" : "#07151e"
         ctx.fillText(label, pillX + 6, pillY + 13, textW)
         ctx.restore()
       }
@@ -218,7 +233,7 @@ export default function BoxOverlayCanvas({
       }
       if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [containerRef, videoRef])
+  }, [containerRef, theme, videoRef])
 
   return (
     <canvas
