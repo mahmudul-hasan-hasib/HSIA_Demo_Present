@@ -16,6 +16,7 @@ from config import (
     DETECTOR_MAX_DET,
     DETECTOR_NMS_IOU,
     INDEXES_DIR,
+    LIVE_FLUSH_FRAMES,
     MIN_CROP_SIDE,
     MIN_SEGMENT_DURATION_SEC,
     MODELS_DIR,
@@ -32,6 +33,7 @@ from tracking import BestShotSelector, EmaBoxSmoother, ReIDGallery, l2_normalize
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[float, str, int], None]
+LiveSink = Callable[[int, dict[int, list[dict]], int], None]
 TRACKER_PATH = Path(__file__).resolve().parent / TRACKER_CONFIG
 
 ATTRIBUTE_PROMPTS = [
@@ -96,7 +98,7 @@ class VisitSegment:
 
 @dataclass
 class GlobalPerson:
-    person_id: int
+    person_index: int
     best_crop_path: str
     reid_embedding: np.ndarray
     clip_embedding: np.ndarray
@@ -303,7 +305,7 @@ def save_vector_index(video_id: str, people: list[GlobalPerson]) -> None:
 
     reid_vectors = np.stack([l2_normalize(p.reid_embedding) for p in people]).astype(np.float32)
     clip_vectors = np.stack([l2_normalize(p.clip_embedding) for p in people]).astype(np.float32)
-    person_ids = [p.person_id for p in people]
+    person_ids = [p.person_index for p in people]
 
     np.save(directory / "reid.npy", reid_vectors)
     np.save(directory / "clip.npy", clip_vectors)
@@ -383,6 +385,7 @@ def detect_and_track(
     progress: ProgressCallback | None,
     detected_count: int = 0,
     reid_threshold: float = 0.75,
+    live_sink: LiveSink | None = None,
 ) -> tuple[list[VisitSegment], dict[int, list[dict]]]:
     from ultralytics import YOLO
 
@@ -402,6 +405,8 @@ def detect_and_track(
     frame_map: dict[int, list[dict]] = {}
     next_segment_id = 1
     last_progress_update = 0.0
+    seen_track_ids: set[int] = set()
+    live_flush_start = 0
     smoother = EmaBoxSmoother()
     best_shot = BestShotSelector()
     gallery = ReIDGallery(threshold=min(REID_GALLERY_THRESHOLD, max(0.5, reid_threshold - 0.2)))
@@ -447,6 +452,7 @@ def detect_and_track(
             for track_id, raw_bbox, conf in zip(ids, xyxy, confs):
                 track_id = int(track_id)
                 present_ids.add(track_id)
+                seen_track_ids.add(track_id)
                 raw_bbox = [round(float(v), 2) for v in raw_bbox]
                 conf = round(float(conf), 4)
                 bbox = smoother.smooth(track_id, raw_bbox, frame_idx, width, height)
@@ -539,11 +545,20 @@ def detect_and_track(
         ]:
             close_track(stale_id)
 
+        live_count = len(seen_track_ids) or detected_count
+        if live_sink and (frame_idx + 1) % LIVE_FLUSH_FRAMES == 0:
+            batch = {i: frame_map[i] for i in range(live_flush_start, frame_idx + 1) if i in frame_map}
+            live_flush_start = frame_idx + 1
+            live_sink(frame_idx, batch, live_count)
         if progress and total_frames > 0:
             pct = 5.0 + 68.0 * (frame_idx + 1) / total_frames
             if pct - last_progress_update >= 1.0 or frame_idx + 1 == total_frames:
                 last_progress_update = pct
-                progress(round(pct, 1), "Detecting & tracking people", detected_count)
+                progress(round(pct, 1), "Detecting & tracking people", live_count)
+
+    if live_sink and live_flush_start <= max(frame_map, default=-1):
+        batch = {i: frame_map[i] for i in range(live_flush_start, frame_idx + 2) if i in frame_map}
+        live_sink(frame_idx, batch, len(seen_track_ids) or detected_count)
 
     for track_id in list(active.keys()):
         close_track(track_id)
@@ -641,8 +656,8 @@ def cluster_segments(
             ]
             best_cluster["centroid"] = l2_normalize(np.mean(np.stack(vectors), axis=0))
 
-    for new_person_id, cluster in enumerate(clusters, start=1):
-        cluster["person_id"] = new_person_id
+    for person_index, cluster in enumerate(clusters, start=1):
+        cluster["person_id"] = person_index
 
     people: list[GlobalPerson] = []
     crops_dir = CROPS_DIR / video_id
@@ -650,10 +665,10 @@ def cluster_segments(
     for cluster in clusters:
         members: list[VisitSegment] = cluster["segments"]
         visits: list[list[VisitSegment]] = cluster["visits"]
-        person_id = int(cluster["person_id"])
+        person_index = int(cluster["person_id"])
         best = max(members, key=lambda s: (s.best_crop_score, s.best_crop_conf, s.duration_sec))
         top = sorted(members, key=lambda s: s.best_crop_score, reverse=True)[:PERSON_TOP_K_EMBEDDINGS]
-        person_crop_rel = f"crops/{video_id}/person_{person_id}.jpg"
+        person_crop_rel = f"crops/{video_id}/person_{person_index}.jpg"
         canonical_path = STORAGE_DIR / person_crop_rel
         if best.best_crop_path and (STORAGE_DIR / best.best_crop_path).exists():
             shutil.copyfile(STORAGE_DIR / best.best_crop_path, canonical_path)
@@ -664,7 +679,7 @@ def cluster_segments(
             if candidate is not None and candidate != canonical_path:
                 candidate.unlink(missing_ok=True)
             segment.best_crop_path = person_crop_rel
-        person_crops[person_id] = person_crop_rel
+        person_crops[person_index] = person_crop_rel
 
         total_dwell = sum(s.duration_sec for s in members)
         first_seen = min(s.entry_sec for s in members)
@@ -689,7 +704,7 @@ def cluster_segments(
             )
         )
         person = GlobalPerson(
-            person_id=person_id,
+            person_index=person_index,
             best_crop_path=person_crop_rel,
             reid_embedding=reid_vec,
             clip_embedding=clip_vec,
@@ -706,8 +721,8 @@ def cluster_segments(
         people.append(person)
         for visit_number, visit_members in enumerate(visits, start=1):
             for segment in sorted(visit_members, key=lambda s: s.entry_sec):
-                segment.global_person_id = person_id
-                segment_lookup[segment.segment_id] = (person_id, visit_number)
+                segment.global_person_id = person_index
+                segment_lookup[segment.segment_id] = (person_index, visit_number)
 
     keep_crops = {STORAGE_DIR / path for path in person_crops.values()}
     for stale in list(crops_dir.glob("segment_*.jpg")) + list(crops_dir.glob("person_*.jpg")):
@@ -861,6 +876,8 @@ def run_pipeline(
     conf_threshold: float,
     reid_threshold: float,
     progress: ProgressCallback | None = None,
+    on_metadata: Callable[[float, int, int, int, float], None] | None = None,
+    live_sink: LiveSink | None = None,
 ) -> dict:
     """End-to-end recorded video indexing pipeline."""
     import cv2
@@ -876,6 +893,8 @@ def run_pipeline(
     if fps <= 0 or fps > 240:
         fps = 25.0
     duration_sec = frame_count / fps if frame_count > 0 else 0.0
+    if on_metadata:
+        on_metadata(fps, frame_count, width, height, duration_sec)
 
     if progress:
         progress(1.0, "Loading AI models", 0)
@@ -894,6 +913,7 @@ def run_pipeline(
         height=height,
         progress=progress,
         reid_threshold=reid_threshold,
+        live_sink=live_sink,
     )
     if progress:
         progress(73.0, "Extracting appearance embeddings", len(segments))

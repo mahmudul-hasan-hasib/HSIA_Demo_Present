@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
 )
@@ -61,9 +62,14 @@ class VideoJob(Base):
 
 class GlobalPerson(Base):
     __tablename__ = "global_people"
+    __table_args__ = (
+        UniqueConstraint("video_id", "person_index", name="uq_global_people_video_person_index"),
+        {"sqlite_autoincrement": True},
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     video_id: Mapped[str] = mapped_column(ForeignKey("video_jobs.id"), index=True)
+    person_index: Mapped[int] = mapped_column(Integer, nullable=False)
     best_crop_path: Mapped[str] = mapped_column(String(255), default="")
     description: Mapped[str] = mapped_column(Text, default="")
     total_visits: Mapped[int] = mapped_column(Integer, default=0)

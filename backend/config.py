@@ -11,7 +11,6 @@ DB_PATH = STORAGE_DIR / "db.sqlite"
 for directory in (UPLOADS_DIR, CROPS_DIR, INDEXES_DIR, MODELS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_EXTENSIONS = {".mp4", ".mkv", ".avi"}
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 MODEL_CHOICES = {
@@ -42,3 +41,4 @@ REID_GALLERY_THRESHOLD = 0.55
 REID_GALLERY_MAX_SIZE = 64
 PERSON_TOP_K_EMBEDDINGS = 5
 TRACK_SAMPLE_HZ = 5.0
+LIVE_FLUSH_FRAMES = 7
