@@ -58,6 +58,9 @@ class VideoJob(Base):
     segments: Mapped[list["VisitSegment"]] = relationship(
         back_populates="video", cascade="all, delete-orphan"
     )
+    identity_profiles: Mapped[list["IdentityProfile"]] = relationship(
+        back_populates="video", cascade="all, delete-orphan"
+    )
 
 
 class GlobalPerson(Base):
@@ -106,6 +109,65 @@ class VisitSegment(Base):
 
     video: Mapped[VideoJob] = relationship(back_populates="segments")
     person: Mapped[GlobalPerson | None] = relationship(back_populates="visits")
+
+
+
+class IdentityProfile(Base):
+    __tablename__ = "identity_profiles"
+    __table_args__ = (
+        UniqueConstraint("video_id", "identity_key", name="uq_identity_profiles_video_key"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(ForeignKey("video_jobs.id"), index=True, nullable=False)
+    identity_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    person_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    identity_source: Mapped[str] = mapped_column(String(32), nullable=False, default="body")
+    best_face_crop_path: Mapped[str] = mapped_column(String(512), nullable=True, default="")
+    best_face_quality_score: Mapped[float] = mapped_column(Float, default=0.0)
+    best_body_crop_path: Mapped[str] = mapped_column(String(512), nullable=True, default="")
+    face_embedding_ref: Mapped[str] = mapped_column(String(512), default="")
+    body_embedding_ref: Mapped[str] = mapped_column(String(512), default="")
+    embedding_model: Mapped[str] = mapped_column(String(128), default="")
+    identity_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    first_seen_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    last_seen_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    total_dwell_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    appearance_count: Mapped[int] = mapped_column(Integer, default=0)
+    track_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+    video: Mapped[VideoJob] = relationship(back_populates="identity_profiles")
+    track_links: Mapped[list["IdentityTrackLink"]] = relationship(
+        back_populates="identity", cascade="all, delete-orphan", order_by="IdentityTrackLink.entry_sec"
+    )
+
+
+class IdentityTrackLink(Base):
+    __tablename__ = "identity_track_links"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(ForeignKey("video_jobs.id"), index=True, nullable=False)
+    identity_profile_id: Mapped[int] = mapped_column(
+        ForeignKey("identity_profiles.id"), index=True, nullable=False
+    )
+    visit_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    raw_track_id: Mapped[int] = mapped_column(Integer, default=0)
+    entry_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    exit_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    best_crop_path: Mapped[str] = mapped_column(String(512), default="")
+    face_crop_path: Mapped[str] = mapped_column(String(512), default="")
+    match_method: Mapped[str] = mapped_column(String(32), default="new_profile")
+    match_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    face_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    body_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    identity: Mapped[IdentityProfile] = relationship(back_populates="track_links")
 
 
 engine = create_engine(

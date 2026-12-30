@@ -14,6 +14,7 @@ import {
   type VideoJob,
 } from "./api"
 import BoxOverlayCanvas, { type DrawableBox } from "./components/BoxOverlayCanvas"
+import { IdentitiesPanel } from "./components/IdentitiesPanel"
 import { MorphingInput } from "@/components/ui/morphing-input"
 import { useVideoData } from "./hooks/useVideoData"
 import {
@@ -362,6 +363,7 @@ function App() {
   const [minDwell, setMinDwell] = useState(0)
   const [sort, setSort] = useState('Longest Stay')
   const [expanded, setExpanded] = useState<number[]>([])
+  const [galleryMode, setGalleryMode] = useState<'profiles' | 'identities'>('profiles')
   const [galleryLimit, setGalleryLimit] = useState(12)
 
   const [jobs, setJobs] = useState<VideoJob[]>([])
@@ -860,6 +862,14 @@ function App() {
             </div>
           </section>
         </div> : <>
+          <div className={`${pane} mb-5 flex flex-wrap items-center justify-between gap-3 p-3`}>
+            <div className="flex flex-wrap gap-2" role="tablist" aria-label="People Analytics mode">
+              <button type="button" role="tab" aria-selected={galleryMode==='profiles'} onClick={()=>setGalleryMode('profiles')} className={`min-h-11 rounded-lg border px-4 text-sm font-medium ${galleryMode==='profiles'?'border-cyan-400/30 bg-cyan-400/10 text-signal':'border-transparent text-muted hover:bg-white/5 hover:text-slate-100'}`}>Person Profiles</button>
+              <button type="button" role="tab" aria-selected={galleryMode==='identities'} onClick={()=>setGalleryMode('identities')} className={`min-h-11 rounded-lg border px-4 text-sm font-medium ${galleryMode==='identities'?'border-cyan-400/30 bg-cyan-400/10 text-signal':'border-transparent text-muted hover:bg-white/5 hover:text-slate-100'}`}>Identities</button>
+            </div>
+            {galleryMode==='identities'&&<span className="text-xs text-muted">Single-video persistent identity profiles</span>}
+          </div>
+          {galleryMode==='identities' ? <IdentitiesPanel videoId={activeVideoId} jobStatus={currentJob?.status} onJumpToTime={sec=>{setLayout(1);seek(sec);setView('work')}}/> : <>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[{title:'Total Unique People',value:kpis?.total_unique_people ?? 0,icon:'users'},{title:'Total Appearances / Visits',value:kpis?.total_appearances ?? 0,icon:'repeat'},{title:'Average Dwell Time',value:dwell(kpis?.average_dwell_sec ?? 0),icon:'clock'},{title:'Longest Single Stay',value:dwell(kpis?.longest_stay_sec ?? 0),icon:'activity',note:kpis?.longest_stay_person_id?(safePeople.find(p=>p.id===kpis.longest_stay_person_id)?.label || `Person #${pid(kpis.longest_stay_person_id)}`):undefined}].map(k=><div className={`${pane} p-4`} key={k.title}><div className="flex items-center gap-2 text-muted"><span className="text-signal"><Icon name={k.icon} size={17}/></span>{k.title}</div><div className={`mt-3 text-2xl font-semibold ${mono}`}>{k.value}</div>{k.note&&<p className="mt-1 text-muted">{k.note}</p>}</div>)}
           </div>
@@ -878,6 +888,7 @@ function App() {
           </div>
           {!gallery.length&&<p className={`${pane} p-5 text-muted`}>{!activeVideoId?'Select a video to view people analytics.':'No profiles match your filters.'}</p>}
           {gallery.length>galleryLimit&&<button className="mt-5 min-h-11 rounded-lg border border-edge px-4 text-signal hover:bg-cyan-400/10" onClick={()=>setGalleryLimit(v=>v+12)}>Load more profiles</button>}
+          </>}
         </>}
         </ViewErrorBoundary>
       </main>

@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import json
 import logging
@@ -10,11 +10,27 @@ from typing import Callable
 import numpy as np
 
 from config import (
+    FACE_EMBEDDING_MODEL_PATH,
     CAPTURE_START_HOUR,
     CROP_SIZE,
     CROPS_DIR,
     DETECTOR_MAX_DET,
     DETECTOR_NMS_IOU,
+    FACE_CAPTURE_ENABLED,
+    FACE_CROP_PADDING,
+    FACE_CROP_SIZE,
+    FACE_DETECTOR_NMS_THRESHOLD,
+    FACE_DETECTOR_SCORE_THRESHOLD,
+    FACE_DETECTOR_TOP_K,
+    FACE_MAX_CANDIDATES_PER_PERSON,
+    FACE_MIN_CONFIDENCE,
+    FACE_MIN_HEIGHT_PX,
+    FACE_MIN_QUALITY_DELTA,
+    FACE_MIN_QUALITY_SCORE,
+    FACE_MIN_SHARPNESS,
+    FACE_MIN_WIDTH_PX,
+    FACE_MODEL_PATH,
+    FACE_SAMPLE_INTERVAL_FRAMES,
     INDEXES_DIR,
     LIVE_FLUSH_FRAMES,
     MIN_CROP_SIDE,
@@ -28,7 +44,22 @@ from config import (
     TRACKER_CONFIG,
     TRACK_SAMPLE_HZ,
 )
-from tracking import BestShotSelector, EmaBoxSmoother, ReIDGallery, l2_normalize
+from identity import (
+    EMBEDDING_ARCHIVE_NAME,
+    FACE_MODEL_NAME,
+    FaceEmbedder,
+    IdentityProfileManager,
+    save_embedding_archive,
+)
+from tracking import (
+    BestFaceSelector,
+    BestShotSelector,
+    EmaBoxSmoother,
+    FaceCandidate,
+    FaceQualityAssessor,
+    ReIDGallery,
+    l2_normalize,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +120,14 @@ class VisitSegment:
     global_person_id: int | None = None
     preassigned_person_id: int | None = None
 
+    face_available: bool = False
+    best_face_crop_path: str = ""
+    best_face_quality_score: float = 0.0
+    face_detection_confidence: float | None = None
+    face_capture_timestamp_sec: float | None = None
+    identity_source: str = "body_fallback"
+    face_embedding: np.ndarray | None = None
+
     @property
     def best_bbox(self) -> list[float] | None:
         if not self.bbox_timeline:
@@ -117,6 +156,159 @@ class GlobalPerson:
 class _ActiveTrack:
     segment: VisitSegment
     last_seen_frame: int
+
+class FaceCaptureRuntime:
+    def __init__(self) -> None:
+        self.enabled = bool(FACE_CAPTURE_ENABLED)
+        self.model_path = Path(FACE_MODEL_PATH)
+        self._detector = None
+        self._load_attempted = False
+        self._warned_missing = False
+        self._warned_error = False
+        self.assessor = FaceQualityAssessor(
+            min_confidence=FACE_MIN_CONFIDENCE,
+            min_width_px=FACE_MIN_WIDTH_PX,
+            min_height_px=FACE_MIN_HEIGHT_PX,
+            min_sharpness=FACE_MIN_SHARPNESS,
+            min_quality_score=FACE_MIN_QUALITY_SCORE,
+        )
+        self.selector = BestFaceSelector(
+            interval_frames=FACE_SAMPLE_INTERVAL_FRAMES,
+            min_quality_delta=FACE_MIN_QUALITY_DELTA,
+            crop_size=FACE_CROP_SIZE,
+            crop_padding=FACE_CROP_PADDING,
+            max_candidates_per_person=FACE_MAX_CANDIDATES_PER_PERSON,
+        )
+        self.embedder = FaceEmbedder(FACE_EMBEDDING_MODEL_PATH)
+
+    def _ensure_detector(self):
+        import cv2
+
+        if not self.enabled:
+            return None
+        if self._detector is not None or self._load_attempted:
+            return self._detector
+        self._load_attempted = True
+        if not self.model_path.exists():
+            if not self._warned_missing:
+                logger.warning(
+                    "Face capture disabled: model not found at %s (body fallback remains active)",
+                    self.model_path,
+                )
+                self._warned_missing = True
+            return None
+        try:
+            self._detector = cv2.FaceDetectorYN.create(
+                str(self.model_path),
+                "",
+                (320, 320),
+                float(FACE_DETECTOR_SCORE_THRESHOLD),
+                float(FACE_DETECTOR_NMS_THRESHOLD),
+                int(FACE_DETECTOR_TOP_K),
+            )
+        except Exception as exc:
+            if not self._warned_error:
+                logger.warning("Face detector unavailable (%s); body fallback remains active", exc)
+                self._warned_error = True
+            self._detector = None
+        return self._detector
+
+    def detect(self, frame_bgr: np.ndarray) -> list[FaceCandidate]:
+        detector = self._ensure_detector()
+        if detector is None or frame_bgr is None or frame_bgr.size == 0:
+            return []
+        height, width = frame_bgr.shape[:2]
+        detector.setInputSize((width, height))
+        _, faces = detector.detect(frame_bgr)
+        candidates: list[FaceCandidate] = []
+        if faces is None:
+            return candidates
+        for row in faces:
+            vals = [float(v) for v in row.tolist()]
+            if len(vals) < 15:
+                continue
+            x, y, w, h = vals[:4]
+            conf = vals[14]
+            landmarks = vals[4:14]
+            x1 = max(0.0, x)
+            y1 = max(0.0, y)
+            x2 = min(float(width), x + max(0.0, w))
+            y2 = min(float(height), y + max(0.0, h))
+            if x2 - x1 < 1 or y2 - y1 < 1:
+                continue
+            candidates.append(FaceCandidate(bbox=[x1, y1, x2, y2], confidence=conf, landmarks=landmarks))
+        candidates.sort(key=lambda c: c.confidence, reverse=True)
+        return candidates
+
+    def consider(
+        self,
+        *,
+        segment: VisitSegment,
+        track_id: int,
+        frame_bgr: np.ndarray,
+        frame_idx: int,
+        frame_sec: float,
+        person_bbox: list[float],
+        face_dir: Path,
+    ) -> None:
+        try:
+            if not self.enabled or frame_bgr is None or frame_bgr.size == 0:
+                return
+            if not self.selector.should_evaluate(track_id, frame_idx):
+                return
+            self.selector.mark_evaluated(track_id, frame_idx)
+            fh, fw = frame_bgr.shape[:2]
+            px1, py1, px2, py2 = [float(v) for v in person_bbox[:4]]
+            pw, ph = max(1.0, px2 - px1), max(1.0, py2 - py1)
+            ox = max(0, int(round(px1 - 0.15 * pw)))
+            oy = max(0, int(round(py1 - 0.20 * ph)))
+            rx2 = min(fw, int(round(px2 + 0.15 * pw)))
+            ry2 = min(fh, int(round(py2 + 0.15 * ph)))
+            if (rx2 - ox) >= 32 and (ry2 - oy) >= 32:
+                roi = frame_bgr[oy:ry2, ox:rx2]
+                roi_cands = self.detect(roi)
+                candidates = [
+                    FaceCandidate(
+                        bbox=[c.bbox[0] + ox, c.bbox[1] + oy, c.bbox[2] + ox, c.bbox[3] + oy],
+                        confidence=c.confidence,
+                        landmarks=[v + (ox if i % 2 == 0 else oy) for i, v in enumerate(c.landmarks)] if c.landmarks else None,
+                    )
+                    for c in roi_cands
+                ]
+            else:
+                candidates = self.detect(frame_bgr)
+            if not candidates:
+                return
+            face_path = face_dir / f"segment_{segment.segment_id}_face.jpg"
+            saved, record, _assessment = self.selector.consider(
+                key=track_id,
+                frame=frame_bgr,
+                frame_idx=frame_idx,
+                frame_sec=frame_sec,
+                person_bbox=person_bbox,
+                candidates=candidates,
+                assessor=self.assessor,
+                path=face_path,
+            )
+            if not saved or not record:
+                return
+            segment.face_available = True
+            segment.best_face_crop_path = str(face_path.relative_to(STORAGE_DIR)).replace("\\", "/")
+            segment.best_face_quality_score = float(record["best_face_quality_score"])
+            segment.face_detection_confidence = float(record["face_detection_confidence"])
+            segment.face_capture_timestamp_sec = float(record["face_capture_timestamp_sec"])
+            segment.identity_source = "face"
+            embedding = self.embedder.embed_face(
+                frame_bgr=frame_bgr,
+                bbox=list(record.get("face_bbox") or []),
+                landmarks=record.get("face_landmarks"),
+                confidence=float(record["face_detection_confidence"] or 0.0),
+            )
+            segment.face_embedding = embedding if embedding is not None else None
+        except Exception as exc:
+            logger.warning("Face processing failed for track %s: %s", track_id, exc)
+            return
+
 
 
 class EmbeddingExtractor:
@@ -188,8 +380,12 @@ class EmbeddingExtractor:
             logger.warning("torchreid OSNet unavailable (%s); using OpenCLIP for ReID", exc)
             self._reid_backend = "openclip-fallback"
 
+    def ensure_reid_loaded(self) -> None:
+        if self._reid_runtime is None and self._reid_backend == "uninitialized":
+            self._load_reid()
+
     def encode_reid(self, crop_bgr: np.ndarray) -> np.ndarray:
-        self.ensure_loaded()
+        self.ensure_reid_loaded()
         if self._reid_backend == "boxmot-osnet":
             h, w = crop_bgr.shape[:2]
             features = self._reid_runtime.get_features([[0, 0, w, h]], crop_bgr)
@@ -399,6 +595,8 @@ def detect_and_track(
 
     crops_dir = CROPS_DIR / video_id
     crops_dir.mkdir(parents=True, exist_ok=True)
+    face_dir = crops_dir / "faces"
+    face_runtime = FaceCaptureRuntime()
 
     active: dict[int, _ActiveTrack] = {}
     segments: list[VisitSegment] = []
@@ -502,6 +700,19 @@ def detect_and_track(
                     segment.best_crop_score = score
                     segment.best_crop_conf = best_conf
 
+                try:
+                    face_runtime.consider(
+                        segment=segment,
+                        track_id=track_id,
+                        frame_bgr=frame,
+                        frame_idx=frame_idx,
+                        frame_sec=frame_sec,
+                        person_bbox=bbox,
+                        face_dir=face_dir,
+                    )
+                except Exception as face_exc:
+                    logger.warning("Face capture skipped for track %s: %s", track_id, face_exc)
+
                 if segment.preassigned_person_id is None:
                     if frame is not None and frame.size:
                         crop = BestShotSelector.crop_from_bbox(frame, bbox)
@@ -584,6 +795,30 @@ def embed_segments(
         if progress and (index % 10 == 0 or index == total):
             pct = 73.0 + 14.0 * index / max(1, total)
             progress(round(pct, 1), "Extracting appearance embeddings", detected_count)
+
+
+def build_identity_profiles(
+    segments: list[VisitSegment],
+    video_id: str,
+    manager: IdentityProfileManager | None = None,
+) -> IdentityProfileManager:
+    mgr = manager or IdentityProfileManager(video_id=video_id)
+    for segment in sorted(segments, key=lambda s: (s.entry_sec, s.segment_id)):
+        face_emb = segment.face_embedding if segment.face_available else None
+        face_q = segment.best_face_quality_score if face_emb is not None else 0.0
+        mgr.associate_segment(
+            segment_id=int(segment.segment_id),
+            raw_track_id=int(segment.raw_track_id),
+            entry_sec=float(segment.entry_sec),
+            exit_sec=float(segment.exit_sec),
+            duration_sec=float(segment.duration_sec),
+            body_embedding=segment.reid_embedding if segment.reid_embedding is not None else segment.clip_embedding,
+            face_embedding=face_emb,
+            face_quality=float(face_q),
+            best_crop_path=segment.best_crop_path or "",
+            face_crop_path=segment.best_face_crop_path or "",
+        )
+    return mgr
 
 
 def cluster_segments(
@@ -923,6 +1158,19 @@ def run_pipeline(
         progress(88.0, "Clustering visits & re-identifying people", len(segments))
     people, segment_lookup, person_crops = cluster_segments(segments, video_id, reid_threshold)
 
+    identity_manager = build_identity_profiles(segments, video_id)
+    identity_refs = save_embedding_archive(INDEXES_DIR / video_id, identity_manager)
+    identity_archive_rel = str(
+        (INDEXES_DIR / video_id / EMBEDDING_ARCHIVE_NAME).relative_to(STORAGE_DIR)
+    ).replace("\\", "/")
+    identity_profiles_out: list[dict] = []
+    for profile in identity_manager.profiles:
+        entry = profile.to_dict()
+        face_key, body_key = identity_refs.get(profile.identity_key, ("", ""))
+        entry["face_embedding_ref"] = f"{identity_archive_rel}#{face_key}" if face_key else ""
+        entry["body_embedding_ref"] = f"{identity_archive_rel}#{body_key}" if body_key else ""
+        identity_profiles_out.append(entry)
+
     frame_boxes = build_frame_boxes(
         frame_map, segments, segment_lookup, max(1, width), max(1, height), person_crops
     )
@@ -943,6 +1191,8 @@ def run_pipeline(
     return {
         "people": people,
         "segments": segments,
+        "identity_profiles": identity_profiles_out,
+        "identity_embedding_model": FACE_MODEL_NAME,
         "fps": round(fps, 4),
         "frame_count": frame_count,
         "width": width,
@@ -951,3 +1201,4 @@ def run_pipeline(
         "device": extractor.device,
         "reid_backend": extractor.reid_backend,
     }
+

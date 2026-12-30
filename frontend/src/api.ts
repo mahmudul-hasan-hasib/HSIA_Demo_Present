@@ -210,6 +210,71 @@ export function getPeople(
   )
 }
 
+export type IdentityAppearance = {
+  appearance_id: number
+  visit_segment_id: number | null
+  raw_track_id: number
+  entry_sec: number
+  exit_sec: number
+  duration_sec: number
+  best_crop_url: string
+  face_crop_url: string
+  match_method: string
+  match_confidence: number
+  face_similarity: number | null
+  body_similarity: number | null
+}
+
+export type IdentityProfile = {
+  id: number
+  video_id: string
+  identity_key: string
+  person_index: number
+  label: string
+  identity_source: string
+  best_face_crop_url: string
+  best_body_crop_url: string
+  best_face_quality_score: number
+  has_face_embedding: boolean
+  has_body_embedding: boolean
+  embedding_model: string
+  identity_confidence: number
+  first_seen_sec: number
+  last_seen_sec: number
+  total_dwell_sec: number
+  total_span_sec: number
+  longest_stay_sec: number
+  appearance_count: number
+  track_ids: number[]
+  match_methods: string[]
+}
+
+export type IdentityDetail = IdentityProfile & {
+  appearances: IdentityAppearance[]
+}
+
+export function getIdentities(videoId: string, signal?: AbortSignal): Promise<IdentityProfile[]> {
+  return request<IdentityProfile[]>(`/api/videos/${encodeURIComponent(videoId)}/identities`, { signal })
+}
+
+export function getIdentityDetail(
+  videoId: string,
+  identityId: number,
+  signal?: AbortSignal,
+): Promise<IdentityDetail> {
+  return request<IdentityDetail>(
+    `/api/videos/${encodeURIComponent(videoId)}/identities/${identityId}`,
+    { signal },
+  )
+}
+
+export function buildIdentities(videoId: string): Promise<IdentityProfile[]> {
+  return request<IdentityProfile[]>(
+    `/api/videos/${encodeURIComponent(videoId)}/identities/build`,
+    { method: "POST" },
+  )
+}
+
 export type FrameBoxesPayload = {
   frame_idx: number
   frame_sec: number

@@ -12,7 +12,7 @@ from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.schema import CreateTable
 
 from config import DB_PATH, INDEXES_DIR, STORAGE_DIR
-from database import GlobalPerson
+from database import GlobalPerson, IdentityProfile, IdentityTrackLink
 
 CROP_INDEX_RE = re.compile(r"person_(\d+)\.jpg$")
 
@@ -22,8 +22,12 @@ def backup_database(conn: sqlite3.Connection) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     target = backup_dir / f"db_{stamp}.sqlite"
-    with sqlite3.connect(target) as dst:
+    dst = sqlite3.connect(target)
+    try:
         conn.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
     return target
 
 
@@ -74,10 +78,46 @@ def remap_index_files(video_id: str, id_map: dict[int, int], index_map: dict[int
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
 
+
+def identity_tables_ddl() -> list[str]:
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    tables = [IdentityProfile.__table__, IdentityTrackLink.__table__]
+    stmts: list[str] = []
+    dialect = sa_sqlite.dialect()
+    for table in tables:
+        stmts.append(str(CreateTable(table, if_not_exists=True).compile(dialect=dialect)).strip().rstrip(";"))
+        for index in table.indexes:
+            stmts.append(str(CreateIndex(index, if_not_exists=True).compile(dialect=dialect)).strip().rstrip(";"))
+    return stmts
+
+
+def ensure_identity_schema(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent schema upgrade; never drops or rewrites existing tables."""
+    existing_tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    missing = [
+        t for t in ("identity_profiles", "identity_track_links") if t not in existing_tables
+    ]
+    if not missing:
+        for stmt in identity_tables_ddl():
+            conn.execute(stmt)
+        return
+    conn.commit()
+    backup = backup_database(conn)
+    print(f"Additive migration backup written to {backup}")
+    for stmt in identity_tables_ddl():
+        conn.execute(stmt)
+    conn.commit()
+
+
 def migrate() -> None:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=OFF")
+    ensure_identity_schema(conn)
     backup = backup_database(conn)
     print(f"Backup written to {backup}")
 

@@ -27,6 +27,8 @@ from config import (
     DEFAULT_CONF,
     DEFAULT_MODEL,
     DEFAULT_REID_THRESHOLD,
+    FACE_CROP_PADDING,
+    FACE_CROP_SIZE,
     FRAME_MATCH_WINDOW,
     INDEXES_DIR,
     MODEL_CHOICES,
@@ -34,8 +36,21 @@ from config import (
     TRACK_SAMPLE_HZ,
     UPLOADS_DIR,
 )
-from database import GlobalPerson, SessionLocal, VideoJob, VisitSegment, init_db
-from pipeline import VectorIndex, EmbeddingExtractor, run_pipeline
+from database import GlobalPerson, IdentityProfile, IdentityTrackLink, SessionLocal, VideoJob, VisitSegment, init_db
+from identity import (
+    EMBEDDING_ARCHIVE_NAME,
+    FACE_MODEL_NAME,
+    IdentityProfileManager,
+    save_embedding_archive,
+)
+from pipeline import (
+    EmbeddingExtractor,
+    VisitSegment as PipelineVisitSegment,
+    FaceCaptureRuntime,
+    VectorIndex,
+    run_pipeline,
+)
+from tracking import BestShotSelector
 from video_formats import VideoConversionError, transcode_to_browser_mp4
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -150,6 +165,49 @@ class PersonOut(BaseModel):
     visits: list[VisitOut] = []
 
 
+class IdentityAppearanceOut(BaseModel):
+    appearance_id: int = 0
+    visit_segment_id: int | None = None
+    raw_track_id: int = 0
+    entry_sec: float = 0.0
+    exit_sec: float = 0.0
+    duration_sec: float = 0.0
+    best_crop_url: str = ""
+    face_crop_url: str = ""
+    match_method: str = "new_profile"
+    match_confidence: float = 0.0
+    face_similarity: float | None = None
+    body_similarity: float | None = None
+
+
+class IdentityProfileOut(BaseModel):
+    id: int
+    video_id: str
+    identity_key: str
+    person_index: int
+    label: str
+    identity_source: str
+    best_face_crop_url: str = ""
+    best_body_crop_url: str = ""
+    best_face_quality_score: float = 0.0
+    has_face_embedding: bool = False
+    has_body_embedding: bool = False
+    embedding_model: str = ""
+    identity_confidence: float = 0.0
+    first_seen_sec: float = 0.0
+    last_seen_sec: float = 0.0
+    total_dwell_sec: float = 0.0
+    total_span_sec: float = 0.0
+    longest_stay_sec: float = 0.0
+    appearance_count: int = 0
+    track_ids: list[int] = []
+    match_methods: list[str] = []
+
+
+class IdentityDetailOut(IdentityProfileOut):
+    appearances: list[IdentityAppearanceOut] = []
+
+
 class JobSummary(BaseModel):
     id: str
     filename: str
@@ -254,6 +312,152 @@ class TextSearchRequest(BaseModel):
     min_visits: int = 0
     stayed_gt_sec: float = 0.0
     morning_only: bool = False
+
+
+def persist_identity_profiles_for_video(
+    db,
+    video_id: str,
+    identity_entries: list[dict],
+    segment_row_by_segment_id: dict[int, VisitSegment] | None = None,
+) -> dict[str, IdentityProfile]:
+    """Idempotently write per-video identity profiles + links inside an open DB transaction.
+
+    Restart/reprocessing safe: replaces only this video's profile rows atomically.
+    """
+    segment_row_by_segment_id = segment_row_by_segment_id or {}
+    existing_profile_ids = [
+        row[0]
+        for row in db.execute(
+            select(IdentityProfile.id).where(IdentityProfile.video_id == video_id)
+        ).all()
+    ]
+    if existing_profile_ids:
+        db.query(IdentityTrackLink).filter(
+            IdentityTrackLink.identity_profile_id.in_(existing_profile_ids)
+        ).delete(synchronize_session=False)
+    db.query(IdentityProfile).filter(IdentityProfile.video_id == video_id).delete()
+    db.flush()
+
+    profile_row_by_key: dict[str, IdentityProfile] = {}
+    for entry in identity_entries or []:
+        p_row = IdentityProfile(
+            video_id=video_id,
+            identity_key=str(entry.get("identity_key")),
+            person_index=int(entry.get("person_index") or 1),
+            identity_source=str(entry.get("identity_source") or "body"),
+            best_face_crop_path=str(entry.get("best_face_crop_path") or ""),
+            best_face_quality_score=float(entry.get("best_face_quality_score") or 0.0),
+            best_body_crop_path=str(entry.get("best_body_crop_path") or ""),
+            face_embedding_ref=str(entry.get("face_embedding_ref") or ""),
+            body_embedding_ref=str(entry.get("body_embedding_ref") or ""),
+            embedding_model=str(entry.get("embedding_model") or ""),
+            identity_confidence=float(entry.get("identity_confidence") or 0.0),
+            first_seen_sec=float(entry.get("first_seen_sec") or 0.0),
+            last_seen_sec=float(entry.get("last_seen_sec") or 0.0),
+            total_dwell_sec=float(entry.get("total_dwell_sec") or 0.0),
+            appearance_count=int(entry.get("appearance_count") or len(entry.get("appearances") or [])),
+            track_ids_json=json.dumps(entry.get("track_ids") or []),
+        )
+        db.add(p_row)
+        db.flush()
+        profile_row_by_key[p_row.identity_key] = p_row
+        for app in entry.get("appearances") or []:
+            linked_seg = segment_row_by_segment_id.get(int(app.get("segment_id") or 0))
+            db.add(
+                IdentityTrackLink(
+                    video_id=video_id,
+                    identity_profile_id=p_row.id,
+                    visit_segment_id=int(linked_seg.id) if linked_seg is not None and linked_seg.id is not None else None,
+                    raw_track_id=int(app.get("raw_track_id") or 0),
+                    entry_sec=float(app.get("entry_sec") or 0.0),
+                    exit_sec=float(app.get("exit_sec") or 0.0),
+                    duration_sec=float(app.get("duration_sec") or 0.0),
+                    best_crop_path=str(app.get("best_crop_path") or ""),
+                    face_crop_path=str(app.get("face_crop_path") or ""),
+                    match_method=str(app.get("match_method") or "new_profile"),
+                    match_confidence=float(app.get("match_confidence") or 0.0),
+                    face_similarity=app.get("face_similarity"),
+                    body_similarity=app.get("body_similarity"),
+                )
+            )
+    db.flush()
+    return profile_row_by_key
+
+
+def serialize_identity_profile(profile: IdentityProfile, db=None) -> IdentityDetailOut:
+    links = list(profile.track_links or [])
+    if not links and db is not None:
+        links = (
+            db.execute(
+                select(IdentityTrackLink)
+                .where(IdentityTrackLink.identity_profile_id == profile.id)
+                .order_by(IdentityTrackLink.entry_sec)
+            )
+            .scalars()
+            .all()
+        )
+    links = sorted(links, key=lambda item: (item.entry_sec, item.id or 0))
+    track_ids: list[int] = []
+    match_methods: list[str] = []
+    appearances: list[IdentityAppearanceOut] = []
+    longest_stay = 0.0
+    for item in links:
+        tid = int(item.raw_track_id)
+        if tid not in track_ids:
+            track_ids.append(tid)
+        if item.match_method and item.match_method not in match_methods:
+            match_methods.append(item.match_method)
+        longest_stay = max(longest_stay, float(item.duration_sec or 0.0))
+        appearances.append(
+            IdentityAppearanceOut(
+                appearance_id=int(item.id or 0),
+                visit_segment_id=int(item.visit_segment_id) if item.visit_segment_id is not None else None,
+                raw_track_id=tid,
+                entry_sec=round(float(item.entry_sec), 2),
+                exit_sec=round(float(item.exit_sec), 2),
+                duration_sec=round(float(item.duration_sec), 2),
+                best_crop_url=f"/media/{item.best_crop_path}" if item.best_crop_path else "",
+                face_crop_url=f"/media/{item.face_crop_path}" if item.face_crop_path else "",
+                match_method=item.match_method or "new_profile",
+                match_confidence=round(float(item.match_confidence), 4),
+                face_similarity=round(float(item.face_similarity), 4) if item.face_similarity is not None else None,
+                body_similarity=round(float(item.body_similarity), 4) if item.body_similarity is not None else None,
+            )
+        )
+    try:
+        stored_tracks = [int(t) for t in json.loads(profile.track_ids_json or "[]")]
+    except Exception:
+        stored_tracks = []
+    for tid in stored_tracks:
+        if tid not in track_ids:
+            track_ids.append(tid)
+
+    first_seen = round(float(profile.first_seen_sec), 2)
+    last_seen = round(float(profile.last_seen_sec), 2)
+    return IdentityDetailOut(
+        id=int(profile.id),
+        video_id=str(profile.video_id),
+        identity_key=str(profile.identity_key),
+        person_index=int(profile.person_index),
+        label=f"Identity #{int(profile.person_index):03d}",
+        identity_source=str(profile.identity_source or "body"),
+        best_face_crop_url=f"/media/{profile.best_face_crop_path}" if profile.best_face_crop_path else "",
+        best_body_crop_url=f"/media/{profile.best_body_crop_path}" if profile.best_body_crop_path else "",
+        best_face_quality_score=round(float(profile.best_face_quality_score or 0.0), 4),
+        has_face_embedding=bool(profile.face_embedding_ref),
+        has_body_embedding=bool(profile.body_embedding_ref),
+        embedding_model=str(profile.embedding_model or ""),
+        identity_confidence=round(float(profile.identity_confidence or 0.0), 4),
+        first_seen_sec=first_seen,
+        last_seen_sec=last_seen,
+        total_dwell_sec=round(float(profile.total_dwell_sec or 0.0), 2),
+        total_span_sec=round(max(0.0, last_seen - first_seen), 2),
+        longest_stay_sec=round(longest_stay, 2),
+        appearance_count=int(profile.appearance_count or len(appearances)),
+        track_ids=track_ids,
+        match_methods=match_methods,
+        appearances=appearances,
+    )
 
 
 def person_display_numbers(db, video_id: str) -> dict[int, int]:
@@ -658,6 +862,24 @@ def _process_video_job_locked(video_id: str) -> None:
             person.best_crop_path = person.best_crop_path.replace(old_crop_prefix, new_crop_prefix)
         for segment in result["segments"]:
             segment.best_crop_path = segment.best_crop_path.replace(old_crop_prefix, new_crop_prefix)
+        old_index_prefix = f"faiss_indexes/{staging_id}/"
+        new_index_prefix = f"faiss_indexes/{video_id}/"
+        for segment in result["segments"]:
+            if segment.best_face_crop_path:
+                segment.best_face_crop_path = segment.best_face_crop_path.replace(old_crop_prefix, new_crop_prefix)
+        identity_entries = result.get("identity_profiles") or []
+        for entry in identity_entries:
+            for key in ("best_face_crop_path", "best_body_crop_path"):
+                entry[key] = str(entry.get(key) or "").replace(old_crop_prefix, new_crop_prefix)
+            for key in ("face_embedding_ref", "body_embedding_ref"):
+                entry[key] = (
+                    str(entry.get(key) or "")
+                    .replace(old_crop_prefix, new_crop_prefix)
+                    .replace(old_index_prefix, new_index_prefix)
+                )
+            for app in entry.get("appearances", []):
+                app["best_crop_path"] = str(app.get("best_crop_path") or "").replace(old_crop_prefix, new_crop_prefix)
+                app["face_crop_path"] = str(app.get("face_crop_path") or "").replace(old_crop_prefix, new_crop_prefix)
         rewrite_staged_index_paths(staging_id, video_id)
         with SessionLocal() as db:
             artifact_backups: list[tuple[Path, Path]] = []
@@ -688,10 +910,10 @@ def _process_video_job_locked(video_id: str) -> None:
                     db.add(row)
                     db.flush()
                     person_id_map[person_index] = (int(row.id), person_index)
+                segment_row_by_segment_id: dict[int, VisitSegment] = {}
                 for segment in result["segments"]:
                     mapped = person_id_map.get(int(segment.global_person_id)) if segment.global_person_id is not None else None
-                    db.add(
-                        VisitSegment(
+                    seg_row = VisitSegment(
                             video_id=video_id,
                             global_person_id=mapped[0] if mapped else None,
                             raw_track_id=segment.raw_track_id,
@@ -704,7 +926,12 @@ def _process_video_job_locked(video_id: str) -> None:
                             best_crop_path=segment.best_crop_path,
                             description=segment.description,
                         )
-                    )
+                    db.add(seg_row)
+                    segment_row_by_segment_id[int(segment.segment_id)] = seg_row
+                db.flush()
+
+                persist_identity_profiles_for_video(db, video_id, identity_entries, segment_row_by_segment_id)
+
                 artifact_backups, promoted_artifacts = promote_staged_artifacts(video_id, staging_id)
                 remap_index_people(video_id, person_id_map)
                 job = db.get(VideoJob, video_id)
@@ -944,6 +1171,248 @@ def list_people(
                 for visit in person.visits:
                     visit.bbox_timeline = []
         return {"total": len(filtered), "people": [p.model_dump() for p in people_out]}
+
+
+def _representative_timeline_samples(row: VisitSegment, max_samples: int = 5) -> list[tuple[int, float, list[float]]]:
+    try:
+        raw = json.loads(row.bbox_timeline) if isinstance(row.bbox_timeline, str) else (row.bbox_timeline or [])
+    except Exception:
+        raw = []
+    if not isinstance(raw, list) or not raw:
+        return []
+    items = [
+        item for item in raw
+        if isinstance(item, dict) and item.get("bbox") and item.get("frame_idx") is not None
+    ]
+    if not items:
+        return []
+    items.sort(key=lambda x: int(x.get("frame_idx") or 0))
+    bucket_count = min(max_samples, len(items))
+    chosen: list[tuple[int, float, list[float]]] = []
+    for b in range(bucket_count):
+        lo = b * len(items) // bucket_count
+        hi = max(lo + 1, (b + 1) * len(items) // bucket_count)
+        chunk = items[lo:hi]
+        best = max(chunk, key=lambda x: float(x.get("conf") or 0.0))
+        bbox = [float(v) for v in list(best["bbox"])[:4]]
+        if len(bbox) == 4 and (bbox[2] - bbox[0]) > 8 and (bbox[3] - bbox[1]) > 8:
+            fidx = max(0, int(best.get("frame_idx") or 0))
+            fsec = float(best.get("frame_sec") or best.get("timestamp") or 0.0)
+            chosen.append((fidx, fsec, bbox))
+    seen: set[int] = set()
+    out: list[tuple[int, float, list[float]]] = []
+    for item in chosen:
+        if item[0] not in seen:
+            seen.add(item[0])
+            out.append(item)
+    return out
+
+
+def build_identities_from_indexed_visits(db, video_id: str) -> list[IdentityDetailOut]:
+    job = get_job_or_404(db, video_id)
+    if job.status == "processing" or video_id in ACTIVE_JOBS:
+        raise HTTPException(status_code=409, detail="Video is currently processing; try again when indexing finishes")
+
+    seg_rows = (
+        db.execute(
+            select(VisitSegment)
+            .where(VisitSegment.video_id == video_id)
+            .order_by(VisitSegment.entry_sec, VisitSegment.id)
+        )
+        .scalars()
+        .all()
+    )
+    people_rows = db.execute(select(GlobalPerson).where(GlobalPerson.video_id == video_id)).scalars().all()
+    person_by_id = {int(r.id): r for r in people_rows}
+
+    vi = VectorIndex.load(video_id)
+    reid_vectors = getattr(vi, "_reid_vectors", None)
+    vi_pos_by_id = {int(pid): i for i, pid in enumerate(vi.person_ids)}
+
+    mgr = IdentityProfileManager(video_id)
+    runtime = FaceCaptureRuntime()
+    face_dir = STORAGE_DIR / "crops" / video_id / "faces"
+    face_dir.mkdir(parents=True, exist_ok=True)
+
+    seg_by_db_id: dict[int, VisitSegment] = {int(r.id): r for r in seg_rows}
+    seg_dc_by_db_id: dict[int, PipelineVisitSegment] = {
+        int(r.id): PipelineVisitSegment(
+            segment_id=int(r.id),
+            raw_track_id=int(r.raw_track_id),
+            entry_sec=float(r.entry_sec),
+            exit_sec=float(r.exit_sec),
+            duration_sec=float(r.duration_sec),
+            best_crop_path=str(r.best_crop_path or ""),
+        )
+        for r in seg_rows
+    }
+
+    schedule: dict[int, list[tuple[int, float, list[float]]]] = {}
+    body_pick: dict[int, tuple[float, int, list[float]]] = {}
+    for r in seg_rows:
+        samples = _representative_timeline_samples(r, max_samples=3)
+        for fidx, fsec, bbox in samples:
+            schedule.setdefault(fidx, []).append((int(r.id), fsec, bbox))
+            area = max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+            prev = body_pick.get(int(r.id))
+            if prev is None or area > prev[0]:
+                body_pick[int(r.id)] = (area, fidx, bbox)
+
+    body_target_owner: dict[int, list[tuple[int, list[float]]]] = {}
+    for db_seg_id, (_area, fidx, bbox) in body_pick.items():
+        body_target_owner.setdefault(fidx, []).append((db_seg_id, bbox))
+    body_crops: dict[int, np.ndarray] = {}
+
+    video_path = UPLOADS_DIR / job.filename
+    if schedule and video_path.is_file():
+        cap = cv2.VideoCapture(str(video_path))
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or job.fps or 25.0) or 25.0
+            cur = 0
+            for target in sorted(schedule.keys()):
+                while cur < target:
+                    if not cap.grab():
+                        break
+                    cur += 1
+                if cur < target:
+                    break
+                ok, frame = cap.read()
+                cur = target + 1
+                if not ok or frame is None:
+                    continue
+                for db_seg_id, fsec, bbox in schedule[target]:
+                    seg_dc = seg_dc_by_db_id.get(db_seg_id)
+                    if seg_dc is None:
+                        continue
+                    runtime.consider(
+                        segment=seg_dc,
+                        track_id=db_seg_id,
+                        frame_bgr=frame,
+                        frame_idx=int(target),
+                        frame_sec=float(fsec) if fsec else float(target) / fps,
+                        person_bbox=bbox,
+                        face_dir=face_dir,
+                    )
+                for db_seg_id, bbox in body_target_owner.get(target, ()):
+                    if db_seg_id not in body_crops:
+                        crop = BestShotSelector.crop_from_bbox(frame, bbox)
+                        if crop is not None and crop.size > 0:
+                            body_crops[db_seg_id] = crop
+        finally:
+            cap.release()
+
+    per_visit_body: dict[int, np.ndarray] = {}
+    if body_crops:
+        try:
+            extractor = EmbeddingExtractor()
+            for db_seg_id, crop in body_crops.items():
+                try:
+                    vec = extractor.encode_reid(crop)
+                    if vec is not None and np.all(np.isfinite(vec)):
+                        per_visit_body[db_seg_id] = np.asarray(vec, dtype=np.float32)
+                except Exception as exc:
+                    logger.warning("Body embedding skipped for segment %s: %s", db_seg_id, exc)
+        except Exception as exc:
+            logger.warning("Body ReID unavailable during identity rebuild (%s); using stored index vectors", exc)
+
+    for row in seg_rows:
+        seg_dc = seg_dc_by_db_id[int(row.id)]
+        body_emb = per_visit_body.get(int(row.id))
+        if body_emb is None and row.global_person_id is not None:
+            person_row = person_by_id.get(int(row.global_person_id))
+            if person_row is not None and reid_vectors is not None:
+                pos = vi_pos_by_id.get(int(person_row.id))
+                if pos is None:
+                    pos = vi_pos_by_id.get(int(person_row.person_index))
+                if pos is not None and 0 <= pos < len(reid_vectors):
+                    body_emb = np.asarray(reid_vectors[pos], dtype=np.float32)
+
+        mgr.associate_segment(
+            segment_id=int(row.id),
+            raw_track_id=int(row.raw_track_id),
+            entry_sec=float(row.entry_sec),
+            exit_sec=float(row.exit_sec),
+            duration_sec=float(row.duration_sec),
+            body_embedding=body_emb,
+            face_embedding=seg_dc.face_embedding,
+            face_quality=float(seg_dc.best_face_quality_score or 0.0),
+            best_crop_path=str(row.best_crop_path or ""),
+            face_crop_path=str(seg_dc.best_face_crop_path or ""),
+        )
+
+    refs = save_embedding_archive(INDEXES_DIR / video_id, mgr)
+    archive_rel = f"faiss_indexes/{video_id}/{EMBEDDING_ARCHIVE_NAME}"
+    entries = mgr.to_summary_list()
+    for entry in entries:
+        face_key, body_key = refs.get(entry["identity_key"], ("", ""))
+        entry["face_embedding_ref"] = f"{archive_rel}#{face_key}" if face_key else ""
+        entry["body_embedding_ref"] = f"{archive_rel}#{body_key}" if body_key else ""
+
+    persist_identity_profiles_for_video(db, video_id, entries, seg_by_db_id)
+    db.commit()
+    ordered = (
+        db.execute(
+            select(IdentityProfile)
+            .where(IdentityProfile.video_id == video_id)
+            .order_by(IdentityProfile.person_index, IdentityProfile.id)
+        )
+        .scalars()
+        .all()
+    )
+    return [serialize_identity_profile(r, db) for r in ordered]
+
+
+@app.post("/api/videos/{video_id}/identities/build", response_model=list[IdentityProfileOut])
+def build_video_identities(video_id: str):
+    with SessionLocal() as db:
+        return build_identities_from_indexed_visits(db, video_id)
+
+
+@app.get("/api/videos/{video_id}/identities", response_model=list[IdentityProfileOut])
+def list_video_identities(video_id: str):
+    with SessionLocal() as db:
+        get_job_or_404(db, video_id)
+        rows = (
+            db.execute(
+                select(IdentityProfile)
+                .where(IdentityProfile.video_id == video_id)
+                .order_by(IdentityProfile.person_index, IdentityProfile.id)
+            )
+            .scalars()
+            .all()
+        )
+        return [serialize_identity_profile(row, db) for row in rows]
+
+
+def _get_video_identity_or_404(db, video_id: str, identity_id: int) -> IdentityProfile:
+    row = db.get(IdentityProfile, identity_id)
+    if row is None or row.video_id != video_id:
+        raise HTTPException(status_code=404, detail="Identity not found for this video")
+    return row
+
+
+@app.get("/api/videos/{video_id}/identities/{identity_id}", response_model=IdentityDetailOut)
+def get_video_identity(video_id: str, identity_id: int):
+    with SessionLocal() as db:
+        get_job_or_404(db, video_id)
+        row = _get_video_identity_or_404(db, video_id, identity_id)
+        return serialize_identity_profile(row, db)
+
+
+@app.get("/api/videos/{video_id}/identities/{identity_id}/tracks", response_model=list[int])
+def get_video_identity_tracks(video_id: str, identity_id: int):
+    with SessionLocal() as db:
+        get_job_or_404(db, video_id)
+        row = _get_video_identity_or_404(db, video_id, identity_id)
+        return serialize_identity_profile(row, db).track_ids
+
+
+@app.get("/api/videos/{video_id}/identities/{identity_id}/appearances", response_model=list[IdentityAppearanceOut])
+def get_video_identity_appearances(video_id: str, identity_id: int):
+    with SessionLocal() as db:
+        get_job_or_404(db, video_id)
+        row = _get_video_identity_or_404(db, video_id, identity_id)
+        return serialize_identity_profile(row, db).appearances
 
 
 @app.get("/api/videos/{video_id}/frames/{frame_idx}/boxes", response_model=BoxesOut)
