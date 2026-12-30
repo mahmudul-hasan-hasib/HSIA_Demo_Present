@@ -14,6 +14,7 @@ import {
   type VideoJob,
 } from "./api"
 import BoxOverlayCanvas, { type DrawableBox } from "./components/BoxOverlayCanvas"
+import { MorphingInput } from "@/components/ui/morphing-input"
 import { useVideoData } from "./hooks/useVideoData"
 import {
   readActiveVideoId,
@@ -608,11 +609,18 @@ function App() {
   function expandTile(videoId: string) {
     if (!videoId) return
     if (layout !== 1) setLastGridLayout(layout)
+    const slotIndex = gridSlots.indexOf(videoId)
+    if (slotIndex !== -1) setActiveSlot(slotIndex)
     setActiveVideoId(videoId)
     setTime(0)
     setPlaying(false)
     setLayout(1)
     setView('work')
+  }
+  function focusGridTile(index: number) {
+    if (index < 0 || index >= layout) return
+    setActiveSlot(index)
+    setActiveVideoId(gridSlots[index] ?? '')
   }
   function assignSlot(index: number, videoId: string) {
     if (index < 0 || index > 3) return
@@ -627,7 +635,11 @@ function App() {
     setGridSlots(next)
     try { localStorage.setItem(GRID_SLOTS_STORAGE_KEY, JSON.stringify(next)) } catch {}
     setActiveSlot(index)
-    if (nextId) setActiveVideoId(nextId)
+    if (nextId) {
+      setActiveVideoId(nextId)
+    } else if (index === activeSlot || (gridSlots[index] && gridSlots[index] === activeVideoId)) {
+      setActiveVideoId('')
+    }
   }
   async function startReprocess(videoId: string) {
     if (!videoId || reprocessingId) return
@@ -674,7 +686,7 @@ function App() {
   return <div className="min-h-screen lg:flex">
     <aside className={`sticky top-0 z-20 flex flex-col border-b border-edge bg-sidebar lg:h-screen lg:shrink-0 lg:border-r lg:border-b-0 ${collapsed?'lg:w-[72px]':'lg:w-[218px]'}`}>
       <div className="flex min-h-[69px] items-center gap-3 border-b border-edge/75 px-4 lg:px-[17px]">
-        <div className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-cyan-400/30 bg-cyan-400/12 text-signal"><Icon name="radar" size={22}/></div>
+        <div className="size-9 shrink-0 overflow-hidden rounded-[10px] border border-cyan-400/30 bg-white"><img src="/regnox-logo.png" alt="" aria-hidden="true" className="size-full object-contain"/></div>
         <div className={collapsed?'lg:hidden':''}><div className="text-[21px] leading-none font-bold tracking-[-.055em]">Regno<span className="text-signal">x</span></div><div className="mt-1 text-xs font-medium tracking-wide text-muted">Video Intelligence</div></div>
         <button type="button" className={`${iconButton} ml-auto lg:hidden`} aria-label={collapsed?'Expand navigation':'Collapse navigation'} aria-expanded={!collapsed} onClick={()=>setCollapsed(v=>!v)}><Icon name="panel"/></button>
       </div>
@@ -690,7 +702,7 @@ function App() {
 
     <div className="min-w-0 flex-1">
       <header className="flex min-h-[69px] flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-edge bg-header px-4 py-2 sm:px-7">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted"><Icon name="folder" size={16}/><span>Projects</span><Icon name="chevron" size={14}/><div className="relative min-w-0"><select aria-label="Select footage" value={view==='work'&&layout!==1?(gridSlots[activeSlot] ?? ''):activeVideoId} onChange={e=>{const id=e.target.value;if(view==='work'&&layout!==1){assignSlot(activeSlot,id)}else{setActiveVideoId(id)}}} className="min-h-11 max-w-[min(56vw,300px)] appearance-none rounded-md bg-transparent pr-6 pl-1 font-medium text-slate-100"><option value="">Select footage…</option>{jobs.map(job=><option key={job.id} value={job.id}>{jobLabel(job)}</option>)}</select><span className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2"><Icon name="down" size={13}/></span></div></div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted"><Icon name="folder" size={16}/><span>Projects</span><Icon name="chevron" size={14}/><div className="relative min-w-0"><select aria-label="Select footage" value={activeVideoId} onChange={e=>{const id=e.target.value;if(view==='work'&&layout!==1){assignSlot(activeSlot,id)}else{setActiveVideoId(id)}}} className="min-h-11 max-w-[min(56vw,300px)] appearance-none rounded-md bg-transparent pr-6 pl-1 font-medium text-slate-100"><option value="">Select footage…</option>{jobs.map(job=><option key={job.id} value={job.id}>{jobLabel(job)}</option>)}</select><span className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2"><Icon name="down" size={13}/></span></div></div>
         <div className="flex flex-wrap items-center gap-3">
           <div role="group" aria-label="Video layout" className="flex items-center gap-0.5 rounded-lg border border-edge bg-canvas p-0.5">
             {[{value:1 as WorkspaceLayout,icon:'single',label:'Single video view',hint:'Single view (1 video)'},{value:2 as WorkspaceLayout,icon:'grid2',label:'2-video grid view',hint:'2-grid (2 videos)'},{value:4 as WorkspaceLayout,icon:'grid4',label:'4-video grid view',hint:'2×2 grid (4 videos)'}].map(item=>{
@@ -734,7 +746,7 @@ function App() {
                 active={activeSlot===index}
                 theme={theme}
                 overlays={overlays}
-                onActivate={()=>setActiveSlot(index)}
+                onActivate={()=>focusGridTile(index)}
                 onAssign={nextId=>assignSlot(index,nextId)}
                 onRemove={()=>assignSlot(index,'')}
                 onExpand={()=>{ if (tileJob) expandTile(tileJob.id) }}
@@ -803,7 +815,33 @@ function App() {
                 </button>
               </div>}
               {searching&&<p role="status" className="text-muted">Searching embeddings…</p>}
-              {tab!==2 ? <div className="relative"><span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted"><Icon name="search" size={16}/></span><input aria-label="Search text attributes" placeholder="e.g., black jacket and backpack" value={query} onChange={e=>setQuery(e.target.value)} className={`${field} w-full pl-9`}/></div> : <label className="block text-muted"><span className="flex justify-between">Minimum dwell time <span className={`${mono} text-signal`}>{minSearch} min</span></span><input type="range" min={0} max={30} value={minSearch} onChange={e=>{setMinSearch(+e.target.value);setSearchHits(null)}} className="h-11 w-full"/></label>}
+                            {tab===0 && (
+                <div className="relative">
+                  <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted"><Icon name="search" size={16}/></span>
+                  <input aria-label="Search visual query" placeholder="e.g., black jacket and backpack" value={query} onChange={e=>setQuery(e.target.value)} className={`${field} w-full pl-9`}/>
+                </div>
+              )}
+              {tab===1 && (
+                <MorphingInput
+                  value={query}
+                  onChange={setQuery}
+                  onSubmit={() => {
+                    if (!activeVideoId || !query.trim() || searching) return
+                    setSearching(true)
+                    void searchByText(activeVideoId, query.trim(), searchFilters(), 20)
+                      .then(data => setSearchHits(Array.isArray(data?.results) ? data.results : []))
+                      .catch(() => setSearchHits(null))
+                      .finally(() => setSearching(false))
+                  }}
+                  placeholder="e.g., black jacket and backpack"
+                  ariaLabel="Search text attributes"
+                  disabled={!activeVideoId || searching}
+                  className="w-full"
+                />
+              )}
+              {tab===2 && (
+                <label className="block text-muted"><span className="flex justify-between">Minimum dwell time <span className={`${mono} text-signal`}>{minSearch} min</span></span><input type="range" min={0} max={30} value={minSearch} onChange={e=>{setMinSearch(+e.target.value);setSearchHits(null)}} className="h-11 w-full"/></label>
+              )}
               <div className="flex flex-wrap gap-1.5">{chips.map((c,i)=><button key={c} aria-pressed={filters.includes(c)} onClick={()=>{setFilters(v=>v.includes(c)?v.filter(x=>x!==c):[...v,c]);setSearchHits(null)}} className={`flex min-h-11 items-center gap-1 rounded-md border px-2 leading-tight ${filters.includes(c)?'border-cyan-400/45 bg-cyan-400/12 text-signal':'border-edge bg-canvas/45 text-muted hover:border-slate-500 hover:text-white'}`}><span className="hidden min-[1380px]:inline-flex"><Icon name={i===1?'repeat':'clock'} size={12}/></span>{c}</button>)}</div>
             </div>
             <div className="border-t border-edge px-4 pt-3.5 pb-4">
@@ -838,7 +876,7 @@ function App() {
               <button onClick={()=>jump(p,p.visits[0]?.entry_sec ?? 0)} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-edge text-signal hover:bg-cyan-400/10"><Icon name="play" size={14}/>View in Video</button>
             </article>)}
           </div>
-          {!gallery.length&&<p className={`${pane} p-5 text-muted`}>No profiles match your filters.</p>}
+          {!gallery.length&&<p className={`${pane} p-5 text-muted`}>{!activeVideoId?'Select a video to view people analytics.':'No profiles match your filters.'}</p>}
           {gallery.length>galleryLimit&&<button className="mt-5 min-h-11 rounded-lg border border-edge px-4 text-signal hover:bg-cyan-400/10" onClick={()=>setGalleryLimit(v=>v+12)}>Load more profiles</button>}
         </>}
         </ViewErrorBoundary>

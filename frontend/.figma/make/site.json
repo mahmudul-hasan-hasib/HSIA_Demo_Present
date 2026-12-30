@@ -1,6 +1,9 @@
 {
   "title": "Regnox",
   "description": "Regnox video intelligence: search CCTV footage by appearance or attributes, review person visits and dwell times, and analyze video activity to support faster security investigations.",
+  "icons": {
+    "icon": "/regnox-logo.png"
+  },
   "robots": {
     "index": false
   },

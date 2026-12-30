@@ -59,7 +59,6 @@ export function useVideoData(
     try {
       const status = await getStatus(vid, controller.signal)
       if (controller.signal.aborted || seq !== seqRef.current) return
-      if (status.active_video_id && status.active_video_id !== vid) return
       setCurrentJob(status)
       setApiError("")
       const isIndexed = status.status === "processing" || status.status === "completed"
@@ -111,7 +110,7 @@ export function useVideoData(
         setApiError(err instanceof Error ? err.message : "Could not load video")
       }
     } finally {
-      inFlightRef.current = false
+      if (seq === seqRef.current) inFlightRef.current = false
     }
   }, [])
 
