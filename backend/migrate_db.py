@@ -12,7 +12,7 @@ from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.schema import CreateTable
 
 from config import DB_PATH, INDEXES_DIR, STORAGE_DIR
-from database import GlobalPerson, IdentityProfile, IdentityTrackLink
+from database import CrossVideoCandidate, CrossVideoSearch, GlobalPerson, IdentityProfile, IdentityTrackLink
 
 CROP_INDEX_RE = re.compile(r"person_(\d+)\.jpg$")
 
@@ -111,6 +111,47 @@ def ensure_identity_schema(conn: sqlite3.Connection) -> None:
     for stmt in identity_tables_ddl():
         conn.execute(stmt)
     conn.commit()
+
+
+def cross_video_tables_ddl() -> list[str]:
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    tables = [CrossVideoSearch.__table__, CrossVideoCandidate.__table__]
+    stmts: list[str] = []
+    dialect = sa_sqlite.dialect()
+    for table in tables:
+        stmts.append(str(CreateTable(table, if_not_exists=True).compile(dialect=dialect)).strip().rstrip(";"))
+        for index in table.indexes:
+            stmts.append(str(CreateIndex(index, if_not_exists=True).compile(dialect=dialect)).strip().rstrip(";"))
+    return stmts
+
+
+def ensure_cross_video_schema(conn: sqlite3.Connection) -> bool:
+    """Additive, idempotent cross-video schema migration.
+
+    Creates cross_video_searches and cross_video_candidates only; never drops,
+    rewrites, or modifies identity_profiles / visit_segments / global_people.
+    Returns True when a backup was taken because tables were missing.
+    """
+    existing_tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    missing = [
+        t for t in ("cross_video_searches", "cross_video_candidates") if t not in existing_tables
+    ]
+    if missing:
+        conn.commit()
+        backup = backup_database(conn)
+        print(f"Cross-video additive migration backup written to {backup}")
+        for stmt in cross_video_tables_ddl():
+            conn.execute(stmt)
+        conn.commit()
+        return True
+    for stmt in cross_video_tables_ddl():
+        conn.execute(stmt)
+    conn.commit()
+    return False
 
 
 def migrate() -> None:
@@ -258,4 +299,20 @@ def migrate() -> None:
 
 
 if __name__ == "__main__":
-    migrate()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Database schema maintenance")
+    parser.add_argument(
+        "--cross-video-only",
+        action="store_true",
+        help="Run only additive cross-video tables migration (never rewrites global_people/visit_segments)",
+    )
+    args = parser.parse_args()
+    if args.cross_video_only:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            ensure_cross_video_schema(conn)
+        finally:
+            conn.close()
+    else:
+        migrate()

@@ -15,6 +15,7 @@ import {
 } from "./api"
 import BoxOverlayCanvas, { type DrawableBox } from "./components/BoxOverlayCanvas"
 import { IdentitiesPanel } from "./components/IdentitiesPanel"
+import { CrossVideoSearchPanel } from "./components/CrossVideoSearchPanel"
 import { MorphingInput } from "@/components/ui/morphing-input"
 import { useVideoData } from "./hooks/useVideoData"
 import {
@@ -363,7 +364,8 @@ function App() {
   const [minDwell, setMinDwell] = useState(0)
   const [sort, setSort] = useState('Longest Stay')
   const [expanded, setExpanded] = useState<number[]>([])
-  const [galleryMode, setGalleryMode] = useState<'profiles' | 'identities'>('profiles')
+  const [galleryMode, setGalleryMode] = useState<'profiles' | 'identities' | 'cross-video'>('profiles')
+  const [crossVideoSourceIdentityId, setCrossVideoSourceIdentityId] = useState<number | null>(null)
   const [galleryLimit, setGalleryLimit] = useState(12)
 
   const [jobs, setJobs] = useState<VideoJob[]>([])
@@ -567,6 +569,13 @@ function App() {
       void video.current.play().catch(() => setVideoError(true))
     } else video.current.pause()
   }
+  function openVideoAtTime(videoId: string, sec: number) {
+    if (videoId && videoId !== activeVideoId) setActiveVideoId(videoId)
+    setLayout(1)
+    setView('work')
+    window.setTimeout(() => seek(sec), 60)
+  }
+
   function jump(person: Person, moment: number) {
     setSelected(person.id)
     setLayout(1)
@@ -866,10 +875,12 @@ function App() {
             <div className="flex flex-wrap gap-2" role="tablist" aria-label="People Analytics mode">
               <button type="button" role="tab" aria-selected={galleryMode==='profiles'} onClick={()=>setGalleryMode('profiles')} className={`min-h-11 rounded-lg border px-4 text-sm font-medium ${galleryMode==='profiles'?'border-cyan-400/30 bg-cyan-400/10 text-signal':'border-transparent text-muted hover:bg-white/5 hover:text-slate-100'}`}>Person Profiles</button>
               <button type="button" role="tab" aria-selected={galleryMode==='identities'} onClick={()=>setGalleryMode('identities')} className={`min-h-11 rounded-lg border px-4 text-sm font-medium ${galleryMode==='identities'?'border-cyan-400/30 bg-cyan-400/10 text-signal':'border-transparent text-muted hover:bg-white/5 hover:text-slate-100'}`}>Identities</button>
+              <button type="button" role="tab" aria-selected={galleryMode==='cross-video'} onClick={()=>setGalleryMode('cross-video')} className={`min-h-11 rounded-lg border px-4 text-sm font-medium ${galleryMode==='cross-video'?'border-cyan-400/30 bg-cyan-400/10 text-signal':'border-transparent text-muted hover:bg-white/5 hover:text-slate-100'}`}>Cross-Video Search</button>
             </div>
             {galleryMode==='identities'&&<span className="text-xs text-muted">Single-video persistent identity profiles</span>}
+            {galleryMode==='cross-video'&&<span className="text-xs text-muted">Candidate discovery across videos (manual review; no auto-merge)</span>}
           </div>
-          {galleryMode==='identities' ? <IdentitiesPanel videoId={activeVideoId} jobStatus={currentJob?.status} onJumpToTime={sec=>{setLayout(1);seek(sec);setView('work')}}/> : <>
+          {galleryMode==='identities' ? <IdentitiesPanel videoId={activeVideoId} jobStatus={currentJob?.status} onJumpToTime={sec=>{setLayout(1);seek(sec);setView('work')}} onCrossVideoSearch={(identityId)=>{setCrossVideoSourceIdentityId(identityId);setGalleryMode('cross-video')}}/> : galleryMode==='cross-video' ? <CrossVideoSearchPanel initialSourceIdentityId={crossVideoSourceIdentityId} onOpenAppearance={openVideoAtTime} /> : <>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[{title:'Total Unique People',value:kpis?.total_unique_people ?? 0,icon:'users'},{title:'Total Appearances / Visits',value:kpis?.total_appearances ?? 0,icon:'repeat'},{title:'Average Dwell Time',value:dwell(kpis?.average_dwell_sec ?? 0),icon:'clock'},{title:'Longest Single Stay',value:dwell(kpis?.longest_stay_sec ?? 0),icon:'activity',note:kpis?.longest_stay_person_id?(safePeople.find(p=>p.id===kpis.longest_stay_person_id)?.label || `Person #${pid(kpis.longest_stay_person_id)}`):undefined}].map(k=><div className={`${pane} p-4`} key={k.title}><div className="flex items-center gap-2 text-muted"><span className="text-signal"><Icon name={k.icon} size={17}/></span>{k.title}</div><div className={`mt-3 text-2xl font-semibold ${mono}`}>{k.value}</div>{k.note&&<p className="mt-1 text-muted">{k.note}</p>}</div>)}
           </div>

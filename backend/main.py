@@ -6,7 +6,9 @@ import logging
 import os
 import shutil
 import threading
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -35,8 +37,25 @@ from config import (
     STORAGE_DIR,
     TRACK_SAMPLE_HZ,
     UPLOADS_DIR,
+    CROSS_VIDEO_INDEX_DIR,
+    CROSS_VIDEO_DEFAULT_TOP_K,
+    CROSS_VIDEO_MAX_TOP_K,
+    CROSS_VIDEO_INDEX_LRU_MAX_BYTES,
+    CROSS_VIDEO_INDEX_LRU_MAX_FILES,
 )
-from database import GlobalPerson, IdentityProfile, IdentityTrackLink, SessionLocal, VideoJob, VisitSegment, init_db
+from database import (
+    CrossVideoCandidate,
+    CrossVideoSearch,
+    GlobalPerson,
+    IdentityProfile,
+    IdentityTrackLink,
+    SessionLocal,
+    VideoJob,
+    VisitSegment,
+    init_db,
+)
+import cross_video
+from cross_video_index import CrossVideoSearchIndex, CrossVideoIndexBusyError
 from identity import (
     EMBEDDING_ARCHIVE_NAME,
     FACE_MODEL_NAME,
@@ -63,6 +82,15 @@ JOB_LOCKS_GUARD = threading.Lock()
 INFERENCE_LOCK = threading.Lock()
 PREVIEW_LOCK = threading.Lock()
 ACTIVE_JOBS: set[str] = set()
+CROSS_VIDEO_INDEX = CrossVideoSearchIndex(
+    CROSS_VIDEO_INDEX_DIR,
+    STORAGE_DIR,
+    INDEXES_DIR,
+    lru_max_files=CROSS_VIDEO_INDEX_LRU_MAX_FILES,
+    lru_max_bytes=CROSS_VIDEO_INDEX_LRU_MAX_BYTES,
+)
+CROSS_VIDEO_ACTIVE: set[int] = set()
+CROSS_VIDEO_CANCEL: set[int] = set()
 
 
 def job_lock(video_id: str) -> threading.Lock:
@@ -114,17 +142,40 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
 
 @app.on_event("startup")
 def recover_interrupted_jobs() -> None:
+    # Additive cross-video schema migration (creates missing tables only; never rewrites Stage 1/2 data).
+    import sqlite3 as _sqlite3
+    from migrate_db import ensure_cross_video_schema as _ensure_cross_video_schema
+    from config import DB_PATH as _DB_PATH
+    _conn = _sqlite3.connect(_DB_PATH)
+    try:
+        _ensure_cross_video_schema(_conn)
+    finally:
+        _conn.close()
+
     with SessionLocal() as db:
         stale = db.execute(select(VideoJob).where(VideoJob.status.in_(["queued", "processing"]))).scalars().all()
         for job in stale:
             job.status = "failed"
             job.stage = "Processing interrupted"
             job.error_message = "Processing was interrupted by a server restart. Please reprocess the video."
-        if stale:
+        stale_searches = db.execute(
+            select(CrossVideoSearch).where(CrossVideoSearch.status.in_(["queued", "running"]))
+        ).scalars().all()
+        now = datetime.now(timezone.utc)
+        for search in stale_searches:
+            search.status = "interrupted"
+            search.stage = "Interrupted by server restart"
+            search.cancel_requested = False
+            search.error_message = "Cross-video search was interrupted by a server restart. Run the search again."
+            search.completed_at = now
+            search.updated_at = now
+        if stale or stale_searches:
             db.commit()
         # Ensure no stale in-memory locks survive restart state.
         with JOB_LOCKS_GUARD:
             ACTIVE_JOBS.clear()
+        CROSS_VIDEO_ACTIVE.clear()
+        CROSS_VIDEO_CANCEL.clear()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -313,12 +364,145 @@ class TextSearchRequest(BaseModel):
     stayed_gt_sec: float = 0.0
     morning_only: bool = False
 
+class CrossVideoTargetOut(BaseModel):
+    identity_id: int
+    video_id: str
+    identity_key: str
+    person_index: int
+    label: str
+    identity_source: str
+    appearance_count: int
+    first_seen_sec: float
+    last_seen_sec: float
+    total_dwell_sec: float
+    best_face_crop_url: str = ""
+    best_body_crop_url: str = ""
+    face_embedding_available: bool = False
+    body_embedding_available: bool = False
+    video_original_name: str = ""
+    video_status: str = ""
+
+
+class CrossVideoSearchRequest(BaseModel):
+    source_identity_id: int = Field(..., ge=1)
+    top_k: int = Field(CROSS_VIDEO_DEFAULT_TOP_K, ge=1, le=CROSS_VIDEO_MAX_TOP_K)
+    video_ids: list[str] | None = None
+    exclude_source_video: bool = True
+    min_confidence: float = Field(0.0, ge=0.0, le=1.0)
+    settings: dict | None = None
+
+
+class CrossVideoReviewRequest(BaseModel):
+    review_status: Literal["confirmed", "rejected", "unreviewed"]
+    review_note: str = ""
+
+
+class CrossVideoIndexStatusOut(BaseModel):
+    index_dir_name: str
+    generation_id: str
+    updated_at: str | None = None
+    indexed_video_count: int
+    indexed_profile_count: int
+    face_vectors: int
+    body_vectors: int
+    face_index_ntotal: int
+    body_index_ntotal: int
+    dirty_video_count: int
+    dirty_video_ids: list[str] = []
+    is_synced: bool
+    rebuild_in_progress: bool
+    per_video: dict[str, dict] = {}
+
+
+class CrossVideoSearchStatusOut(BaseModel):
+    search_id: int
+    source_video_id: str
+    source_identity_profile_id: int
+    source_identity_key: str
+    source_person_index: int
+    source_fingerprint: str = ""
+    status: str
+    stage: str
+    progress_pct: float
+    processed_videos: int
+    total_videos: int
+    top_k: int
+    exclude_source_video: bool
+    min_confidence: float
+    requested_target_video_ids: list[str] = []
+    resolved_target_video_ids: list[str] = []
+    video_availability: list[dict] = []
+    is_partial: bool = False
+    candidate_count: int = 0
+    rejected_count: int = 0
+    ambiguous_rejected_count: int = 0
+    below_min_confidence_count: int = 0
+    compared_count: int = 0
+    cancel_requested: bool = False
+    error_message: str | None = None
+    duration_ms: int = 0
+    created_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    updated_at: str | None = None
+
+
+class CrossVideoCandidateOut(BaseModel):
+    candidate_id: int
+    search_id: int
+    video_id: str
+    video_original_name: str = ""
+    video_status: str = ""
+    identity_profile_id: int
+    identity_key: str
+    person_index: int
+    label: str
+    identity_source: str
+    rank: int
+    method: str
+    internal_confidence: float
+    face_similarity: float | None = None
+    face_max_similarity: float | None = None
+    body_similarity: float | None = None
+    supporting_face_pairs: int = 0
+    face_prototypes_used: int = 0
+    retrieval_sources: str = ""
+    face_retrieval_rank: int | None = None
+    body_retrieval_rank: int | None = None
+    reason: str = ""
+    explanation: str = ""
+    warnings: list[str] = []
+    profile_fingerprint: str = ""
+    review_status: str = "unreviewed"
+    review_note: str = ""
+    reviewed_at: str | None = None
+    review_updated_at: str | None = None
+    best_face_crop_url: str = ""
+    best_body_crop_url: str = ""
+    first_seen_sec: float = 0.0
+    last_seen_sec: float = 0.0
+    total_dwell_sec: float = 0.0
+    appearance_count: int = 0
+    snapshot: dict = {}
+
+
+class CrossVideoSearchResultsOut(BaseModel):
+    search: CrossVideoSearchStatusOut
+    total: int
+    total_before_review_filter: int
+    limit: int
+    offset: int
+    video_counts: list[dict] = []
+    candidates: list[CrossVideoCandidateOut] = []
+
 
 def persist_identity_profiles_for_video(
     db,
     video_id: str,
     identity_entries: list[dict],
     segment_row_by_segment_id: dict[int, VisitSegment] | None = None,
+    segment_vector_data: dict | None = None,
+    archive_dir: Path | None = None,
 ) -> dict[str, IdentityProfile]:
     """Idempotently write per-video identity profiles + links inside an open DB transaction.
 
@@ -339,6 +523,7 @@ def persist_identity_profiles_for_video(
     db.flush()
 
     profile_row_by_key: dict[str, IdentityProfile] = {}
+    created_links: list[tuple[IdentityTrackLink, int]] = []
     for entry in identity_entries or []:
         p_row = IdentityProfile(
             video_id=video_id,
@@ -362,9 +547,9 @@ def persist_identity_profiles_for_video(
         db.flush()
         profile_row_by_key[p_row.identity_key] = p_row
         for app in entry.get("appearances") or []:
-            linked_seg = segment_row_by_segment_id.get(int(app.get("segment_id") or 0))
-            db.add(
-                IdentityTrackLink(
+            app_seg_id = int(app.get("segment_id") or 0)
+            linked_seg = segment_row_by_segment_id.get(app_seg_id)
+            link_row = IdentityTrackLink(
                     video_id=video_id,
                     identity_profile_id=p_row.id,
                     visit_segment_id=int(linked_seg.id) if linked_seg is not None and linked_seg.id is not None else None,
@@ -379,8 +564,34 @@ def persist_identity_profiles_for_video(
                     face_similarity=app.get("face_similarity"),
                     body_similarity=app.get("body_similarity"),
                 )
-            )
+            db.add(link_row)
+            created_links.append((link_row, app_seg_id))
     db.flush()
+
+    target_archive_dir = Path(archive_dir) if archive_dir is not None else (INDEXES_DIR / video_id)
+    link_vectors: dict[int, dict] = {}
+    if segment_vector_data:
+        for link_row, app_seg_id in created_links:
+            if not link_row.id:
+                continue
+            raw_vec = segment_vector_data.get(int(app_seg_id))
+            if raw_vec is None:
+                continue
+            if isinstance(raw_vec, dict):
+                link_vectors[int(link_row.id)] = {
+                    "face": raw_vec.get("face"),
+                    "body": raw_vec.get("body"),
+                    "face_quality": float(raw_vec.get("face_quality") or 0.0),
+                    "face_width_px": float(raw_vec.get("face_width_px") or 0.0),
+                }
+            elif isinstance(raw_vec, (tuple, list)) and len(raw_vec) >= 4:
+                link_vectors[int(link_row.id)] = {
+                    "face": raw_vec[0],
+                    "body": raw_vec[1],
+                    "face_quality": float(raw_vec[2] or 0.0),
+                    "face_width_px": float(raw_vec[3] or 0.0),
+                }
+    cross_video.write_segment_vector_archive(target_archive_dir, link_vectors)
     return profile_row_by_key
 
 
@@ -930,7 +1141,14 @@ def _process_video_job_locked(video_id: str) -> None:
                     segment_row_by_segment_id[int(segment.segment_id)] = seg_row
                 db.flush()
 
-                persist_identity_profiles_for_video(db, video_id, identity_entries, segment_row_by_segment_id)
+                persist_identity_profiles_for_video(
+                    db,
+                    video_id,
+                    identity_entries,
+                    segment_row_by_segment_id,
+                    segment_vector_data=result.get("identity_segment_vectors"),
+                    archive_dir=INDEXES_DIR / staging_id,
+                )
 
                 artifact_backups, promoted_artifacts = promote_staged_artifacts(video_id, staging_id)
                 remap_index_people(video_id, person_id_map)
@@ -971,6 +1189,432 @@ def _process_video_job_locked(video_id: str) -> None:
             LIVE_FRAME_BOXES.pop(video_id, None)
 
 
+
+def _utc_iso(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    return str(value)
+
+
+def _json_load(value, default):
+    if value in (None, "", "null"):
+        return default
+    try:
+        parsed = json.loads(value)
+        return default if parsed is None else parsed
+    except Exception:
+        return default
+
+
+def _json_dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _profile_snapshot(profile: IdentityProfile, video: VideoJob | None = None) -> dict:
+    return {
+        "video_id": profile.video_id,
+        "video_original_name": video.original_name if video else "",
+        "video_status": video.status if video else "",
+        "identity_profile_id": int(profile.id),
+        "identity_key": profile.identity_key,
+        "person_index": int(profile.person_index),
+        "label": f"Identity #{int(profile.person_index):03d}",
+        "identity_source": profile.identity_source or "body",
+        "best_face_crop_url": f"/media/{profile.best_face_crop_path}" if profile.best_face_crop_path else "",
+        "best_body_crop_url": f"/media/{profile.best_body_crop_path}" if profile.best_body_crop_path else "",
+        "best_face_quality_score": round(float(profile.best_face_quality_score or 0.0), 4),
+        "face_embedding_available": bool(profile.face_embedding_ref),
+        "body_embedding_available": bool(profile.body_embedding_ref),
+        "appearance_count": int(profile.appearance_count or 0),
+        "first_seen_sec": round(float(profile.first_seen_sec or 0.0), 3),
+        "last_seen_sec": round(float(profile.last_seen_sec or 0.0), 3),
+        "total_dwell_sec": round(float(profile.total_dwell_sec or 0.0), 3),
+    }
+
+
+def _serialize_cross_video_search(row: CrossVideoSearch) -> CrossVideoSearchStatusOut:
+    return CrossVideoSearchStatusOut(
+        search_id=int(row.id),
+        source_video_id=row.source_video_id,
+        source_identity_profile_id=int(row.source_identity_profile_id),
+        source_identity_key=row.source_identity_key or "",
+        source_person_index=int(row.source_person_index or 0),
+        source_fingerprint=row.source_fingerprint or "",
+        status=row.status,
+        stage=row.stage or "",
+        progress_pct=round(float(row.progress_pct or 0.0), 2),
+        processed_videos=int(row.processed_videos or 0),
+        total_videos=int(row.total_videos or 0),
+        top_k=int(row.top_k or 0),
+        exclude_source_video=bool(row.exclude_source_video),
+        min_confidence=round(float(row.min_confidence or 0.0), 4),
+        requested_target_video_ids=_json_load(row.requested_target_video_ids_json, []),
+        resolved_target_video_ids=_json_load(row.resolved_target_video_ids_json, []),
+        video_availability=_json_load(row.video_availability_json, []),
+        is_partial=bool(row.is_partial),
+        candidate_count=int(row.candidate_count or 0),
+        rejected_count=int(row.rejected_count or 0),
+        ambiguous_rejected_count=int(row.ambiguous_rejected_count or 0),
+        below_min_confidence_count=int(row.below_min_confidence_count or 0),
+        compared_count=int(row.compared_count or 0),
+        cancel_requested=bool(row.cancel_requested),
+        error_message=row.error_message,
+        duration_ms=int(row.duration_ms or 0),
+        created_at=_utc_iso(row.created_at),
+        started_at=_utc_iso(row.started_at),
+        completed_at=_utc_iso(row.completed_at),
+        updated_at=_utc_iso(row.updated_at),
+    )
+
+
+def _serialize_cross_video_candidate(row: CrossVideoCandidate) -> CrossVideoCandidateOut:
+    snap = _json_load(row.profile_snapshot_json, {})
+    return CrossVideoCandidateOut(
+        candidate_id=int(row.id),
+        search_id=int(row.search_id),
+        video_id=row.video_id,
+        video_original_name=snap.get("video_original_name", ""),
+        video_status=snap.get("video_status", ""),
+        identity_profile_id=int(row.identity_profile_id),
+        identity_key=row.identity_key or "",
+        person_index=int(row.person_index or 0),
+        label=f"Identity #{int(row.person_index or 0):03d}",
+        identity_source=row.identity_source or "body",
+        rank=int(row.rank or 0),
+        method=row.method or "face",
+        internal_confidence=round(float(row.internal_confidence or 0.0), 4),
+        face_similarity=round(float(row.face_similarity), 4) if row.face_similarity is not None else None,
+        face_max_similarity=round(float(row.face_max_similarity), 4) if row.face_max_similarity is not None else None,
+        body_similarity=round(float(row.body_similarity), 4) if row.body_similarity is not None else None,
+        supporting_face_pairs=int(row.supporting_face_pairs or 0),
+        face_prototypes_used=int(row.face_prototypes_used or 0),
+        retrieval_sources=row.retrieval_sources or "",
+        face_retrieval_rank=int(row.face_retrieval_rank) if row.face_retrieval_rank is not None else None,
+        body_retrieval_rank=int(row.body_retrieval_rank) if row.body_retrieval_rank is not None else None,
+        reason=row.reason or "",
+        explanation=row.explanation or "",
+        warnings=_json_load(row.warnings_json, []),
+        profile_fingerprint=row.profile_fingerprint or "",
+        review_status=row.review_status or "unreviewed",
+        review_note=row.review_note or "",
+        reviewed_at=_utc_iso(row.reviewed_at),
+        review_updated_at=_utc_iso(row.review_updated_at),
+        best_face_crop_url=snap.get("best_face_crop_url", ""),
+        best_body_crop_url=snap.get("best_body_crop_url", ""),
+        first_seen_sec=float(snap.get("first_seen_sec", 0.0) or 0.0),
+        last_seen_sec=float(snap.get("last_seen_sec", 0.0) or 0.0),
+        total_dwell_sec=float(snap.get("total_dwell_sec", 0.0) or 0.0),
+        appearance_count=int(snap.get("appearance_count", 0) or 0),
+        snapshot=snap,
+    )
+
+
+def _cross_video_search_or_404(db, search_id: int) -> CrossVideoSearch:
+    row = db.get(CrossVideoSearch, int(search_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Cross-video search not found")
+    return row
+
+
+def _resolve_cross_video_targets(db, payload: CrossVideoSearchRequest, source: IdentityProfile) -> tuple[list[str], list[dict]]:
+    requested = [str(v).strip() for v in (payload.video_ids or []) if str(v).strip()]
+    requested = list(dict.fromkeys(requested))
+    all_jobs = db.execute(select(VideoJob)).scalars().all()
+    jobs_by_id = {j.id: j for j in all_jobs}
+    profile_vids = {str(v) for v in db.execute(select(IdentityProfile.video_id).distinct()).scalars().all() if v}
+    if requested:
+        missing = [vid for vid in requested if vid not in jobs_by_id]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown target video_id(s): {', '.join(missing[:10])}")
+        candidate_video_ids = requested
+    else:
+        candidate_video_ids = [vid for vid in jobs_by_id.keys() if vid in profile_vids]
+
+    availability: list[dict] = []
+    resolved: list[str] = []
+    for vid in candidate_video_ids:
+        if payload.exclude_source_video and vid == source.video_id:
+            availability.append({"video_id": vid, "status": "skipped_source", "reason": "Source video excluded"})
+            continue
+        job = jobs_by_id.get(vid)
+        if job is None:
+            availability.append({"video_id": vid, "status": "missing", "reason": "Video not found"})
+            continue
+        if job.status != "completed":
+            availability.append({"video_id": vid, "status": "unavailable", "reason": f"Video status is {job.status}"})
+            continue
+        if vid not in profile_vids:
+            availability.append({"video_id": vid, "status": "unavailable", "reason": "No identity profiles built for this video"})
+            continue
+        availability.append({"video_id": vid, "status": "included", "reason": "", "original_name": job.original_name})
+        resolved.append(vid)
+
+    resolved = list(dict.fromkeys(resolved))
+    if not resolved:
+        reasons = [a for a in availability if a.get("status") not in {"included", "skipped_source"}]
+        detail = "No eligible completed videos with identity profiles were available for cross-video search."
+        if reasons:
+            detail += f" {reasons[0].get('video_id')}: {reasons[0].get('reason')}"
+        raise HTTPException(status_code=400, detail=detail)
+    return resolved, availability
+
+
+def _update_cross_video_search(search_id: int, **fields) -> None:
+    with SessionLocal() as db:
+        row = db.get(CrossVideoSearch, search_id)
+        if row is None:
+            return
+        for key, value in fields.items():
+            setattr(row, key, value)
+        row.updated_at = datetime.now(timezone.utc)
+        db.commit()
+
+def _run_cross_video_search(search_id: int) -> None:
+    started = time.perf_counter()
+    try:
+        with SessionLocal() as db:
+            row = _cross_video_search_or_404(db, search_id)
+            if row.status == "cancelled":
+                return
+            row.status = "running"
+            row.stage = "Loading source identity"
+            row.progress_pct = 1.0
+            row.started_at = datetime.now(timezone.utc)
+            row.updated_at = row.started_at
+            row.error_message = None
+            source_profile_id = int(row.source_identity_profile_id)
+            top_k = int(row.top_k or CROSS_VIDEO_DEFAULT_TOP_K)
+            min_confidence = float(row.min_confidence or 0.0)
+            exclude_source_video = bool(row.exclude_source_video)
+            settings = _json_load(row.settings_json, {})
+            resolved_targets = [str(v) for v in (_json_load(row.resolved_target_video_ids_json, []) or [])]
+            db.commit()
+
+        cfg = cross_video.CrossVideoConfig.from_overrides(settings)
+        with SessionLocal() as db:
+            source = db.get(IdentityProfile, source_profile_id)
+            if source is None:
+                raise RuntimeError("Source identity profile no longer exists")
+            source_video = db.get(VideoJob, source.video_id)
+            source_snapshot = _profile_snapshot(source, source_video)
+            src_vectors = cross_video.load_profile_vectors(
+                source,
+                storage_root=STORAGE_DIR,
+                index_dir=INDEXES_DIR / source.video_id,
+                cache=CROSS_VIDEO_INDEX.vector_cache,
+                max_prototypes=cfg.max_prototypes,
+                face_quality_min=cfg.face_quality_min,
+                face_min_width_px=cfg.face_min_width_px,
+            )
+            source_video_id = source.video_id
+        _update_cross_video_search(search_id, source_snapshot_json=_json_dump(source_snapshot), source_fingerprint=cross_video.profile_fingerprint(source, INDEXES_DIR / source_video_id / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME))
+
+        _update_cross_video_search(search_id, stage="Syncing cross-video index", progress_pct=8.0)
+        with SessionLocal() as db:
+            CROSS_VIDEO_INDEX.sync(db, video_ids=resolved_targets + [source_video_id], cfg=cfg)
+
+        _update_cross_video_search(search_id, stage="Retrieving ranked candidates", progress_pct=18.0)
+        q_face = src_vectors.primary_face if src_vectors.primary_face is not None else (src_vectors.face_vectors[0] if src_vectors.face_vectors else None)
+        q_body = src_vectors.primary_body if src_vectors.primary_body is not None else (src_vectors.body_vectors[0] if src_vectors.body_vectors else None)
+        retrieval = CROSS_VIDEO_INDEX.retrieve(q_face, q_body, top_k=top_k, allowed_video_ids=resolved_targets)
+
+        # dedupe by profile_id preserving best retrieval score order
+        deduped: list[dict] = []
+        seen_pids: set[int] = set()
+        for item in retrieval:
+            pid = int(item["profile_id"])
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            deduped.append(item)
+
+        candidates: list[dict] = []
+        compared_count = 0
+        rejected_count = 0
+        ambiguous_rejected_count = 0
+        below_min_confidence_count = 0
+        total = max(1, len(deduped))
+        availability = []
+        with SessionLocal() as db:
+            cur = db.get(CrossVideoSearch, search_id)
+            availability = _json_load(cur.video_availability_json, []) if cur else []
+        availability_by_video = {a.get("video_id"): a for a in availability if isinstance(a, dict)}
+
+        for idx, item in enumerate(deduped, start=1):
+            if search_id in CROSS_VIDEO_CANCEL:
+                with SessionLocal() as db:
+                    cur = db.get(CrossVideoSearch, search_id)
+                    if cur is not None:
+                        cur.status = "cancelled"
+                        cur.stage = "Cancelled"
+                        cur.cancel_requested = True
+                        cur.completed_at = datetime.now(timezone.utc)
+                        cur.duration_ms = int((time.perf_counter() - started) * 1000)
+                        cur.updated_at = cur.completed_at
+                        db.commit()
+                return
+
+            with SessionLocal() as db:
+                cur = db.get(CrossVideoSearch, search_id)
+                if cur is None:
+                    return
+                if cur.cancel_requested:
+                    CROSS_VIDEO_CANCEL.add(search_id)
+                    cur.status = "cancelled"
+                    cur.stage = "Cancelled"
+                    cur.completed_at = datetime.now(timezone.utc)
+                    cur.duration_ms = int((time.perf_counter() - started) * 1000)
+                    cur.updated_at = cur.completed_at
+                    db.commit()
+                    return
+
+                target = db.get(IdentityProfile, int(item["profile_id"]))
+                if target is None:
+                    continue
+                if exclude_source_video and target.video_id == source_video_id:
+                    continue
+                if resolved_targets and target.video_id not in set(resolved_targets):
+                    continue
+                job = db.get(VideoJob, target.video_id)
+                if job is None or job.status != "completed":
+                    av = availability_by_video.get(target.video_id)
+                    if av is not None:
+                        av["status"] = "partial"
+                        av["reason"] = "Target video became unavailable during search"
+                    continue
+
+                target_vectors = cross_video.load_profile_vectors(
+                    target,
+                    storage_root=STORAGE_DIR,
+                    index_dir=INDEXES_DIR / target.video_id,
+                    cache=CROSS_VIDEO_INDEX.vector_cache,
+                    max_prototypes=cfg.max_prototypes,
+                    face_quality_min=cfg.face_quality_min,
+                    face_min_width_px=cfg.face_min_width_px,
+                )
+                decision = cross_video.decide_cross_video_match(
+                    src_vectors.face_vectors,
+                    target_vectors.face_vectors,
+                    src_vectors.body_vectors,
+                    target_vectors.body_vectors,
+                    source_face_qualities=src_vectors.face_qualities,
+                    target_face_qualities=target_vectors.face_qualities,
+                    source_face_widths=src_vectors.face_widths,
+                    target_face_widths=target_vectors.face_widths,
+                    cfg=cfg,
+                )
+                compared_count += 1
+                if decision.ambiguous:
+                    ambiguous_rejected_count += 1
+                elif not decision.matched:
+                    rejected_count += 1
+                elif float(decision.internal_confidence) < min_confidence:
+                    below_min_confidence_count += 1
+                else:
+                    snap = _profile_snapshot(target, job)
+                    fp = cross_video.profile_fingerprint(target, INDEXES_DIR / target.video_id / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME)
+                    candidates.append({
+                        "video_id": target.video_id,
+                        "identity_profile_id": int(target.id),
+                        "identity_key": target.identity_key,
+                        "person_index": int(target.person_index or 0),
+                        "identity_source": target.identity_source or "body",
+                        "method": decision.method,
+                        "internal_confidence": float(decision.internal_confidence),
+                        "face_similarity": decision.face_similarity,
+                        "face_max_similarity": decision.face_max_similarity,
+                        "body_similarity": decision.body_similarity,
+                        "supporting_face_pairs": int(decision.supporting_face_pairs),
+                        "face_prototypes_used": int(decision.face_prototypes_used),
+                        "retrieval_sources": item.get("retrieval_sources", ""),
+                        "face_retrieval_rank": item.get("face_retrieval_rank"),
+                        "body_retrieval_rank": item.get("body_retrieval_rank"),
+                        "reason": decision.reason,
+                        "explanation": decision.explanation,
+                        "warnings_json": _json_dump(decision.warnings),
+                        "profile_fingerprint": fp,
+                        "profile_snapshot_json": _json_dump(snap),
+                    })
+
+            if idx % 10 == 0 or idx == len(deduped):
+                pct = 18.0 + 75.0 * (idx / total)
+                _update_cross_video_search(
+                    search_id,
+                    stage="Comparing candidate identities",
+                    progress_pct=round(min(95.0, pct), 2),
+                    processed_videos=min(len(resolved_targets), idx),
+                    total_videos=len(resolved_targets),
+                    compared_count=compared_count,
+                    candidate_count=len(candidates),
+                    rejected_count=rejected_count,
+                    ambiguous_rejected_count=ambiguous_rejected_count,
+                    below_min_confidence_count=below_min_confidence_count,
+                    video_availability_json=_json_dump(list(availability_by_video.values())),
+                )
+
+        candidates.sort(
+            key=lambda c: (
+                -float(c.get("internal_confidence") or 0.0),
+                -(float(c["face_similarity"]) if c.get("face_similarity") is not None else -1.0),
+                -(float(c["body_similarity"]) if c.get("body_similarity") is not None else -1.0),
+                c.get("video_id", ""),
+                int(c.get("identity_profile_id", 0)),
+            )
+        )
+        trimmed = candidates[:top_k]
+        for rank, c in enumerate(trimmed, start=1):
+            c["rank"] = rank
+
+        is_partial = any(a.get("status") not in {"included", "skipped_source"} for a in availability_by_video.values())
+        with SessionLocal() as db:
+            cur = db.get(CrossVideoSearch, search_id)
+            if cur is None:
+                return
+            if cur.cancel_requested or search_id in CROSS_VIDEO_CANCEL:
+                cur.status = "cancelled"
+                cur.stage = "Cancelled"
+                cur.completed_at = datetime.now(timezone.utc)
+                cur.duration_ms = int((time.perf_counter() - started) * 1000)
+                cur.updated_at = cur.completed_at
+                db.commit()
+                return
+            db.query(CrossVideoCandidate).filter(CrossVideoCandidate.search_id == search_id).delete()
+            for c in trimmed:
+                db.add(CrossVideoCandidate(search_id=search_id, **c))
+            cur.status = "completed"
+            cur.stage = "Completed"
+            cur.progress_pct = 100.0
+            cur.processed_videos = len(resolved_targets)
+            cur.total_videos = len(resolved_targets)
+            cur.candidate_count = len(trimmed)
+            cur.rejected_count = rejected_count
+            cur.ambiguous_rejected_count = ambiguous_rejected_count
+            cur.below_min_confidence_count = below_min_confidence_count
+            cur.compared_count = compared_count
+            cur.is_partial = bool(is_partial)
+            cur.video_availability_json = _json_dump(list(availability_by_video.values()))
+            cur.completed_at = datetime.now(timezone.utc)
+            cur.duration_ms = int((time.perf_counter() - started) * 1000)
+            cur.updated_at = cur.completed_at
+            db.commit()
+    except Exception as exc:
+        logger.exception("Cross-video search %s failed", search_id)
+        with SessionLocal() as db:
+            cur = db.get(CrossVideoSearch, search_id)
+            if cur is not None:
+                cur.status = "failed"
+                cur.stage = "Failed"
+                cur.error_message = str(exc)
+                cur.completed_at = datetime.now(timezone.utc)
+                cur.duration_ms = int((time.perf_counter() - started) * 1000)
+                cur.updated_at = cur.completed_at
+                db.commit()
+    finally:
+        CROSS_VIDEO_CANCEL.discard(search_id)
+        CROSS_VIDEO_ACTIVE.discard(search_id)
 def get_job_or_404(db, video_id: str) -> VideoJob:
     job = db.get(VideoJob, video_id)
     if job is None:
@@ -1315,6 +1959,7 @@ def build_identities_from_indexed_visits(db, video_id: str) -> list[IdentityDeta
         except Exception as exc:
             logger.warning("Body ReID unavailable during identity rebuild (%s); using stored index vectors", exc)
 
+    segment_vectors: dict[int, tuple] = {}
     for row in seg_rows:
         seg_dc = seg_dc_by_db_id[int(row.id)]
         body_emb = per_visit_body.get(int(row.id))
@@ -1339,6 +1984,14 @@ def build_identities_from_indexed_visits(db, video_id: str) -> list[IdentityDeta
             best_crop_path=str(row.best_crop_path or ""),
             face_crop_path=str(seg_dc.best_face_crop_path or ""),
         )
+        face_vec_seg = seg_dc.face_embedding if seg_dc.face_embedding is not None else None
+        if face_vec_seg is not None or body_emb is not None:
+            segment_vectors[int(row.id)] = (
+                face_vec_seg,
+                body_emb,
+                float(seg_dc.best_face_quality_score or 0.0) if face_vec_seg is not None else 0.0,
+                float(getattr(seg_dc, "face_width_px", 0) or 0),
+            )
 
     refs = save_embedding_archive(INDEXES_DIR / video_id, mgr)
     archive_rel = f"faiss_indexes/{video_id}/{EMBEDDING_ARCHIVE_NAME}"
@@ -1348,7 +2001,9 @@ def build_identities_from_indexed_visits(db, video_id: str) -> list[IdentityDeta
         entry["face_embedding_ref"] = f"{archive_rel}#{face_key}" if face_key else ""
         entry["body_embedding_ref"] = f"{archive_rel}#{body_key}" if body_key else ""
 
-    persist_identity_profiles_for_video(db, video_id, entries, seg_by_db_id)
+    persist_identity_profiles_for_video(
+        db, video_id, entries, seg_by_db_id, segment_vector_data=segment_vectors
+    )
     db.commit()
     ordered = (
         db.execute(
@@ -1659,3 +2314,362 @@ def search_by_text(video_id: str, request: TextSearchRequest):
             "total": len(hits),
             "results": [hit.model_dump() for hit in hits],
         }
+
+
+@app.get("/api/cross-video/targets", response_model=list[CrossVideoTargetOut])
+def list_cross_video_targets():
+    with SessionLocal() as db:
+        jobs = {j.id: j for j in db.execute(select(VideoJob)).scalars().all()}
+        rows = (
+            db.execute(select(IdentityProfile).order_by(IdentityProfile.video_id, IdentityProfile.person_index, IdentityProfile.id))
+            .scalars()
+            .all()
+        )
+        out: list[CrossVideoTargetOut] = []
+        for p in rows:
+            job = jobs.get(p.video_id)
+            if job is None or job.status != "completed":
+                continue
+            out.append(
+                CrossVideoTargetOut(
+                    identity_id=int(p.id),
+                    video_id=p.video_id,
+                    identity_key=p.identity_key,
+                    person_index=int(p.person_index or 0),
+                    label=f"Identity #{int(p.person_index or 0):03d}",
+                    identity_source=p.identity_source or "body",
+                    appearance_count=int(p.appearance_count or 0),
+                    first_seen_sec=round(float(p.first_seen_sec or 0.0), 3),
+                    last_seen_sec=round(float(p.last_seen_sec or 0.0), 3),
+                    total_dwell_sec=round(float(p.total_dwell_sec or 0.0), 3),
+                    best_face_crop_url=f"/media/{p.best_face_crop_path}" if p.best_face_crop_path else "",
+                    best_body_crop_url=f"/media/{p.best_body_crop_path}" if p.best_body_crop_path else "",
+                    face_embedding_available=bool(p.face_embedding_ref),
+                    body_embedding_available=bool(p.body_embedding_ref),
+                    video_original_name=job.original_name,
+                    video_status=job.status,
+                )
+            )
+        return out
+
+
+@app.get("/api/cross-video/index/status", response_model=CrossVideoIndexStatusOut)
+def get_cross_video_index_status():
+    with SessionLocal() as db:
+        st = CROSS_VIDEO_INDEX.status(db)
+    return CrossVideoIndexStatusOut(**st)
+
+
+@app.post("/api/cross-video/index/rebuild")
+def rebuild_cross_video_index():
+    with SessionLocal() as db:
+        try:
+            summary = CROSS_VIDEO_INDEX.rebuild(db)
+        except CrossVideoIndexBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        st = CROSS_VIDEO_INDEX.status(db)
+    return {"status": "ok", "summary": summary, "index": st}
+
+
+@app.post("/api/cross-video/search", status_code=202, response_model=CrossVideoSearchStatusOut)
+def create_cross_video_search(payload: CrossVideoSearchRequest, background_tasks: BackgroundTasks):
+    with SessionLocal() as db:
+        source = db.get(IdentityProfile, int(payload.source_identity_id))
+        if source is None:
+            raise HTTPException(status_code=404, detail="Source identity profile not found")
+        source_job = db.get(VideoJob, source.video_id)
+        if source_job is None:
+            raise HTTPException(status_code=404, detail="Source video not found")
+        if source_job.status != "completed":
+            raise HTTPException(status_code=409, detail="Source video is not completed/indexed")
+        if not source.face_embedding_ref and not source.body_embedding_ref:
+            raise HTTPException(status_code=422, detail="Source identity has no stored embeddings; rebuild identities for that video first")
+
+        settings = payload.settings or {}
+        # validate early
+        cross_video.CrossVideoConfig.from_overrides(settings)
+
+        resolved_targets, availability = _resolve_cross_video_targets(db, payload, source)
+        snap = _profile_snapshot(source, source_job)
+        fp = cross_video.profile_fingerprint(source, INDEXES_DIR / source.video_id / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME)
+        row = CrossVideoSearch(
+            source_video_id=source.video_id,
+            source_identity_profile_id=int(source.id),
+            source_identity_key=source.identity_key,
+            source_person_index=int(source.person_index or 0),
+            source_fingerprint=fp,
+            source_snapshot_json=_json_dump(snap),
+            status="queued",
+            stage="Queued",
+            progress_pct=0.0,
+            top_k=int(payload.top_k),
+            exclude_source_video=bool(payload.exclude_source_video),
+            min_confidence=float(payload.min_confidence),
+            requested_target_video_ids_json=_json_dump(payload.video_ids or []),
+            resolved_target_video_ids_json=_json_dump(resolved_targets),
+            video_availability_json=_json_dump(availability),
+            settings_json=_json_dump(settings),
+            total_videos=len(resolved_targets),
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        search_id = int(row.id)
+        CROSS_VIDEO_ACTIVE.add(search_id)
+        out = _serialize_cross_video_search(row)
+
+    background_tasks.add_task(_run_cross_video_search, search_id)
+    return out
+
+
+@app.get("/api/cross-video/search/{search_id}", response_model=CrossVideoSearchStatusOut)
+def get_cross_video_search(search_id: int):
+    with SessionLocal() as db:
+        row = _cross_video_search_or_404(db, search_id)
+        return _serialize_cross_video_search(row)
+
+
+@app.get("/api/cross-video/search/{search_id}/results", response_model=CrossVideoSearchResultsOut)
+def get_cross_video_search_results(
+    search_id: int,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    include_rejected: bool = Query(False),
+):
+    with SessionLocal() as db:
+        search = _cross_video_search_or_404(db, search_id)
+        base_q = select(CrossVideoCandidate).where(CrossVideoCandidate.search_id == search_id)
+        all_rows = db.execute(base_q.order_by(CrossVideoCandidate.rank.asc(), CrossVideoCandidate.id.asc())).scalars().all()
+        total_before = len(all_rows)
+        filtered = list(all_rows) if include_rejected else [r for r in all_rows if r.review_status != "rejected"]
+        page = filtered[offset: offset + limit]
+
+        counts: dict[str, dict] = {}
+        for r in filtered:
+            item = counts.setdefault(
+                r.video_id,
+                {
+                    "video_id": r.video_id,
+                    "video_original_name": (_json_load(r.profile_snapshot_json, {}) or {}).get("video_original_name", ""),
+                    "candidate_count": 0,
+                    "top_internal_confidence": 0.0,
+                },
+            )
+            item["candidate_count"] += 1
+            item["top_internal_confidence"] = max(item["top_internal_confidence"], float(r.internal_confidence or 0.0))
+
+        return CrossVideoSearchResultsOut(
+            search=_serialize_cross_video_search(search),
+            total=len(filtered),
+            total_before_review_filter=total_before,
+            limit=limit,
+            offset=offset,
+            video_counts=sorted(counts.values(), key=lambda x: (-x["top_internal_confidence"], x["video_id"])),
+            candidates=[_serialize_cross_video_candidate(r) for r in page],
+        )
+
+
+@app.post("/api/cross-video/search/{search_id}/cancel", response_model=CrossVideoSearchStatusOut)
+def cancel_cross_video_search(search_id: int):
+    with SessionLocal() as db:
+        row = _cross_video_search_or_404(db, search_id)
+        if row.status in {"queued", "running"}:
+            row.cancel_requested = True
+            row.stage = "Cancel requested"
+            row.updated_at = datetime.now(timezone.utc)
+            CROSS_VIDEO_CANCEL.add(int(row.id))
+            db.commit()
+            db.refresh(row)
+        return _serialize_cross_video_search(row)
+
+
+def _appearance_cross_video_detail(source: IdentityProfile, target: IdentityProfile) -> dict:
+    # No per-appearance cross-video comparison persisted; compute from segment sidecar when possible.
+    src_dir = INDEXES_DIR / source.video_id
+    tgt_dir = INDEXES_DIR / target.video_id
+    src_sidecar = src_dir / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME
+    tgt_sidecar = tgt_dir / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME
+    cache = CROSS_VIDEO_INDEX.vector_cache
+    src_vecs = cache.get_archive(src_sidecar) if src_sidecar.is_file() else {}
+    tgt_vecs = cache.get_archive(tgt_sidecar) if tgt_sidecar.is_file() else {}
+    available = bool(src_vecs) and bool(tgt_vecs)
+    return {"available": available, "src_sidecar": str(src_sidecar) if src_sidecar.is_file() else "", "tgt_sidecar": str(tgt_sidecar) if tgt_sidecar.is_file() else "", "cache": cache}
+
+
+def _serialize_identity_appearance_rows(rows: list[IdentityTrackLink]) -> list[dict]:
+    out = []
+    for item in rows:
+        out.append({
+            "appearance_id": int(item.id or 0),
+            "visit_segment_id": int(item.visit_segment_id) if item.visit_segment_id is not None else None,
+            "raw_track_id": int(item.raw_track_id),
+            "entry_sec": round(float(item.entry_sec or 0.0), 3),
+            "exit_sec": round(float(item.exit_sec or 0.0), 3),
+            "duration_sec": round(float(item.duration_sec or 0.0), 3),
+            "best_crop_url": f"/media/{item.best_crop_path}" if item.best_crop_path else "",
+            "face_crop_url": f"/media/{item.face_crop_path}" if item.face_crop_path else "",
+            "match_method": item.match_method or "new_profile",
+            "match_confidence": round(float(item.match_confidence or 0.0), 4),
+        })
+    return out
+
+
+def _cross_video_appearance_comparison(source: IdentityProfile, target: IdentityProfile, source_links: list[IdentityTrackLink], target_links: list[IdentityTrackLink]) -> list[dict]:
+    src_dir = INDEXES_DIR / source.video_id
+    tgt_dir = INDEXES_DIR / target.video_id
+    src_sidecar = src_dir / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME
+    tgt_sidecar = tgt_dir / cross_video.SEGMENT_VECTOR_ARCHIVE_NAME
+    cache = CROSS_VIDEO_INDEX.vector_cache
+    src_vecs = cache.get_archive(src_sidecar) if src_sidecar.is_file() else {}
+    tgt_vecs = cache.get_archive(tgt_sidecar) if tgt_sidecar.is_file() else {}
+    if not src_vecs or not tgt_vecs:
+        return []
+
+    # pick best source face/body from sidecar for simple per-target-appearance comparison
+    src_face = None
+    src_body = None
+    src_face_q = -1.0
+    src_body_q = -1.0
+    for link in source_links:
+        tag = f"link_{int(link.id)}"
+        fv = src_vecs.get(f"{tag}__face")
+        bv = src_vecs.get(f"{tag}__body")
+        fq = float(np.asarray(src_vecs.get(f"{tag}__fq", np.array([0.0], dtype=np.float32))).reshape(-1)[0]) if f"{tag}__fq" in src_vecs else 0.0
+        if fv is not None and fq >= src_face_q:
+            src_face = np.asarray(fv, dtype=np.float32).reshape(-1)
+            src_face_q = fq
+        if bv is not None and fq >= src_body_q:
+            src_body = np.asarray(bv, dtype=np.float32).reshape(-1)
+            src_body_q = fq
+
+    rows = []
+    for link in target_links:
+        tag = f"link_{int(link.id)}"
+        fv = tgt_vecs.get(f"{tag}__face")
+        bv = tgt_vecs.get(f"{tag}__body")
+        face_sim = None
+        body_sim = None
+        if src_face is not None and fv is not None:
+            face_sim = cross_video._unit_similarity(src_face, np.asarray(fv, dtype=np.float32).reshape(-1))
+        if src_body is not None and bv is not None:
+            body_sim = cross_video._unit_similarity(src_body, np.asarray(bv, dtype=np.float32).reshape(-1))
+        rows.append({
+            "appearance_id": int(link.id),
+            "face_similarity": round(float(face_sim), 4) if face_sim is not None else None,
+            "body_similarity": round(float(body_sim), 4) if body_sim is not None else None,
+            "similarity_basis": "segment_vectors" if (face_sim is not None or body_sim is not None) else "not_available",
+        })
+    return rows
+
+
+@app.get("/api/cross-video/candidates/{candidate_id}")
+def get_cross_video_candidate(candidate_id: int):
+    with SessionLocal() as db:
+        cand = db.get(CrossVideoCandidate, int(candidate_id))
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Cross-video candidate not found")
+        search = db.get(CrossVideoSearch, int(cand.search_id))
+        source = db.get(IdentityProfile, int(cand.search.source_identity_profile_id)) if search else None
+        target = db.get(IdentityProfile, int(cand.identity_profile_id))
+        source_video = db.get(VideoJob, source.video_id) if source else None
+        target_video = db.get(VideoJob, target.video_id) if target else None
+
+        source_links = []
+        target_links = []
+        if source is not None:
+            source_links = db.execute(select(IdentityTrackLink).where(IdentityTrackLink.identity_profile_id == source.id).order_by(IdentityTrackLink.entry_sec, IdentityTrackLink.id)).scalars().all()
+        if target is not None:
+            target_links = db.execute(select(IdentityTrackLink).where(IdentityTrackLink.identity_profile_id == target.id).order_by(IdentityTrackLink.entry_sec, IdentityTrackLink.id)).scalars().all()
+
+        source_payload = _profile_snapshot(source, source_video) if source else _json_load(search.source_snapshot_json, {}) if search else {}
+        source_payload["appearances"] = _serialize_identity_appearance_rows(source_links)
+        target_payload = _profile_snapshot(target, target_video) if target else _json_load(cand.profile_snapshot_json, {})
+        target_payload["appearances"] = _serialize_identity_appearance_rows(target_links)
+
+        comparison = _cross_video_appearance_comparison(source, target, source_links, target_links) if source and target else []
+        comp_by_id = {c["appearance_id"]: c for c in comparison}
+        for app in target_payload.get("appearances", []):
+            c = comp_by_id.get(app["appearance_id"])
+            if c is None:
+                app["cross_video_face_similarity"] = None
+                app["cross_video_body_similarity"] = None
+                app["similarity_basis"] = "not_available"
+            else:
+                app["cross_video_face_similarity"] = c["face_similarity"]
+                app["cross_video_body_similarity"] = c["body_similarity"]
+                app["similarity_basis"] = c["similarity_basis"]
+
+        # current source comparison against target summary (from candidate decision)
+        source_payload["comparison_to_candidate"] = {
+            "face_similarity": round(float(cand.face_similarity), 4) if cand.face_similarity is not None else None,
+            "body_similarity": round(float(cand.body_similarity), 4) if cand.body_similarity is not None else None,
+            "similarity_basis": "profile_decision",
+        }
+
+        return {
+            "candidate": _serialize_cross_video_candidate(cand).model_dump(),
+            "search": _serialize_cross_video_search(search).model_dump() if search else None,
+            "source": source_payload,
+            "target": target_payload,
+        }
+
+
+@app.get("/api/cross-video/identities/{identity_id}/candidates")
+def get_cross_video_identity_candidates(identity_id: int, limit: int = Query(100, ge=1, le=500)):
+    with SessionLocal() as db:
+        source = db.get(IdentityProfile, int(identity_id))
+        if source is None:
+            raise HTTPException(status_code=404, detail="Identity profile not found")
+        # candidates from searches where this identity was the source
+        source_search_ids = [r[0] for r in db.execute(select(CrossVideoSearch.id).where(CrossVideoSearch.source_identity_profile_id == int(identity_id))).all()]
+        rows = []
+        if source_search_ids:
+            rows = (
+                db.execute(
+                    select(CrossVideoCandidate)
+                    .where(CrossVideoCandidate.search_id.in_(source_search_ids))
+                    .order_by(CrossVideoCandidate.created_at.desc(), CrossVideoCandidate.id.desc())
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+        # also include rows where this identity appeared as target candidate
+        target_rows = (
+            db.execute(
+                select(CrossVideoCandidate)
+                .where(CrossVideoCandidate.identity_profile_id == int(identity_id))
+                .order_by(CrossVideoCandidate.created_at.desc(), CrossVideoCandidate.id.desc())
+                .limit(limit)
+            )
+            .scalars()
+            .all()
+        )
+        by_id = {int(r.id): r for r in rows}
+        for r in target_rows:
+            by_id.setdefault(int(r.id), r)
+        merged = sorted(by_id.values(), key=lambda r: (r.created_at or datetime.min.replace(tzinfo=timezone.utc), int(r.id)), reverse=True)[:limit]
+        return {
+            "identity_id": int(identity_id),
+            "total": len(merged),
+            "candidates": [_serialize_cross_video_candidate(r).model_dump() for r in merged],
+        }
+
+
+@app.post("/api/cross-video/candidates/{candidate_id}/review", response_model=CrossVideoCandidateOut)
+def review_cross_video_candidate(candidate_id: int, payload: CrossVideoReviewRequest):
+    with SessionLocal() as db:
+        cand = db.get(CrossVideoCandidate, int(candidate_id))
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Cross-video candidate not found")
+        now = datetime.now(timezone.utc)
+        cand.review_status = payload.review_status
+        cand.review_note = (payload.review_note or "").strip()
+        cand.review_updated_at = now
+        if payload.review_status == "unreviewed":
+            cand.reviewed_at = None
+        else:
+            cand.reviewed_at = now
+        db.commit()
+        db.refresh(cand)
+        return _serialize_cross_video_candidate(cand)

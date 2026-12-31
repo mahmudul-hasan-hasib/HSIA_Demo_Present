@@ -56,10 +56,12 @@ export function IdentitiesPanel({
   videoId,
   jobStatus,
   onJumpToTime,
+  onCrossVideoSearch,
 }: {
   videoId: string
   jobStatus?: string
   onJumpToTime: (sec: number) => void
+  onCrossVideoSearch?: (identityId: number) => void
 }) {
   const [identities, setIdentities] = useState<IdentityProfile[]>([])
   const [loading, setLoading] = useState(false)
@@ -305,6 +307,15 @@ export function IdentitiesPanel({
                           ))}
                         </div>
                       </div>
+                      {onCrossVideoSearch && (
+                        <button
+                          type="button"
+                          className="inline-flex min-h-10 items-center justify-center gap-2 self-start rounded-lg border border-cyan-400/30 bg-cyan-400/10 px-3 text-sm font-medium text-signal hover:bg-cyan-400/15"
+                          onClick={() => onCrossVideoSearch(activeDetail.id)}
+                        >
+                          Find likely matches in other videos
+                        </button>
+                      )}
                     </div>
                   </div>
 

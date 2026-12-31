@@ -358,3 +358,190 @@ export function searchByText(
     signal,
   })
 }
+
+export type CrossVideoTarget = {
+  identity_id: number
+  video_id: string
+  identity_key: string
+  person_index: number
+  label: string
+  identity_source: string
+  appearance_count: number
+  first_seen_sec: number
+  last_seen_sec: number
+  total_dwell_sec: number
+  best_face_crop_url: string
+  best_body_crop_url: string
+  face_embedding_available: boolean
+  body_embedding_available: boolean
+  video_original_name: string
+  video_status: string
+}
+
+export type CrossVideoSearchStatus = {
+  search_id: number
+  source_video_id: string
+  source_identity_profile_id: number
+  source_identity_key: string
+  source_person_index: number
+  source_fingerprint: string
+  status: string
+  stage: string
+  progress_pct: number
+  processed_videos: number
+  total_videos: number
+  top_k: number
+  exclude_source_video: boolean
+  min_confidence: number
+  requested_target_video_ids: string[]
+  resolved_target_video_ids: string[]
+  video_availability: Array<{ video_id: string; status: string; reason?: string; original_name?: string }>
+  is_partial: boolean
+  candidate_count: number
+  rejected_count: number
+  ambiguous_rejected_count: number
+  below_min_confidence_count: number
+  compared_count: number
+  cancel_requested: boolean
+  error_message?: string | null
+  duration_ms: number
+  created_at?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+  updated_at?: string | null
+}
+
+export type CrossVideoCandidate = {
+  candidate_id: number
+  search_id: number
+  video_id: string
+  video_original_name: string
+  video_status: string
+  identity_profile_id: number
+  identity_key: string
+  person_index: number
+  label: string
+  identity_source: string
+  rank: number
+  method: string
+  internal_confidence: number
+  face_similarity?: number | null
+  face_max_similarity?: number | null
+  body_similarity?: number | null
+  supporting_face_pairs: number
+  face_prototypes_used: number
+  retrieval_sources: string
+  face_retrieval_rank?: number | null
+  body_retrieval_rank?: number | null
+  reason: string
+  explanation: string
+  warnings: string[]
+  profile_fingerprint: string
+  review_status: "unreviewed" | "confirmed" | "rejected"
+  review_note: string
+  reviewed_at?: string | null
+  review_updated_at?: string | null
+  best_face_crop_url: string
+  best_body_crop_url: string
+  first_seen_sec: number
+  last_seen_sec: number
+  total_dwell_sec: number
+  appearance_count: number
+  snapshot: Record<string, unknown>
+}
+
+export type CrossVideoSearchResults = {
+  search: CrossVideoSearchStatus
+  total: number
+  total_before_review_filter: number
+  limit: number
+  offset: number
+  video_counts: Array<{ video_id: string; video_original_name: string; candidate_count: number; top_internal_confidence: number }>
+  candidates: CrossVideoCandidate[]
+}
+
+export type CrossVideoIndexStatus = {
+  index_dir_name: string
+  generation_id: string
+  updated_at?: string | null
+  indexed_video_count: number
+  indexed_profile_count: number
+  face_vectors: number
+  body_vectors: number
+  face_index_ntotal: number
+  body_index_ntotal: number
+  dirty_video_count: number
+  dirty_video_ids: string[]
+  is_synced: boolean
+  rebuild_in_progress: boolean
+  per_video: Record<string, { profile_count: number; face_primary_count: number; body_primary_count: number }>
+}
+
+export function listCrossVideoTargets(signal?: AbortSignal): Promise<CrossVideoTarget[]> {
+  return request<CrossVideoTarget[]>("/api/cross-video/targets", { signal })
+}
+
+export function getCrossVideoIndexStatus(signal?: AbortSignal): Promise<CrossVideoIndexStatus> {
+  return request<CrossVideoIndexStatus>("/api/cross-video/index/status", { signal })
+}
+
+export function rebuildCrossVideoIndex(): Promise<{ status: string; summary: Record<string, unknown>; index: CrossVideoIndexStatus }> {
+  return request("/api/cross-video/index/rebuild", { method: "POST" })
+}
+
+export function createCrossVideoSearch(payload: {
+  source_identity_id: number
+  top_k?: number
+  video_ids?: string[]
+  exclude_source_video?: boolean
+  min_confidence?: number
+  settings?: Record<string, unknown>
+}): Promise<CrossVideoSearchStatus> {
+  return request<CrossVideoSearchStatus>("/api/cross-video/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getCrossVideoSearch(searchId: number, signal?: AbortSignal): Promise<CrossVideoSearchStatus> {
+  return request<CrossVideoSearchStatus>(`/api/cross-video/search/${searchId}`, { signal })
+}
+
+export function getCrossVideoSearchResults(
+  searchId: number,
+  params: { limit?: number; offset?: number; include_rejected?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<CrossVideoSearchResults> {
+  const q = new URLSearchParams()
+  if (params.limit !== undefined) q.set("limit", String(params.limit))
+  if (params.offset !== undefined) q.set("offset", String(params.offset))
+  if (params.include_rejected !== undefined) q.set("include_rejected", String(params.include_rejected))
+  const suffix = q.toString() ? `?${q.toString()}` : ""
+  return request<CrossVideoSearchResults>(`/api/cross-video/search/${searchId}/results${suffix}`, { signal })
+}
+
+export function cancelCrossVideoSearch(searchId: number): Promise<CrossVideoSearchStatus> {
+  return request<CrossVideoSearchStatus>(`/api/cross-video/search/${searchId}/cancel`, { method: "POST" })
+}
+
+export function getCrossVideoCandidateDetail(candidateId: number, signal?: AbortSignal): Promise<{
+  candidate: CrossVideoCandidate
+  search: CrossVideoSearchStatus | null
+  source: Record<string, any>
+  target: Record<string, any>
+}> {
+  return request(`/api/cross-video/candidates/${candidateId}`, { signal })
+}
+
+export function getIdentityCrossVideoCandidates(identityId: number, signal?: AbortSignal): Promise<{ identity_id: number; total: number; candidates: CrossVideoCandidate[] }> {
+  return request(`/api/cross-video/identities/${identityId}/candidates`, { signal })
+}
+
+export function reviewCrossVideoCandidate(candidateId: number, payload: { review_status: "confirmed" | "rejected" | "unreviewed"; review_note?: string }): Promise<CrossVideoCandidate> {
+  return request<CrossVideoCandidate>(`/api/cross-video/candidates/${candidateId}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+}

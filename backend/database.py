@@ -170,6 +170,83 @@ class IdentityTrackLink(Base):
     identity: Mapped[IdentityProfile] = relationship(back_populates="track_links")
 
 
+class CrossVideoSearch(Base):
+    __tablename__ = "cross_video_searches"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_video_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    source_identity_profile_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    source_identity_key: Mapped[str] = mapped_column(String(64), default="")
+    source_person_index: Mapped[int] = mapped_column(Integer, default=0)
+    source_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    source_snapshot_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    stage: Mapped[str] = mapped_column(String(120), default="Queued")
+    progress_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    processed_videos: Mapped[int] = mapped_column(Integer, default=0)
+    total_videos: Mapped[int] = mapped_column(Integer, default=0)
+    top_k: Mapped[int] = mapped_column(Integer, default=50)
+    exclude_source_video: Mapped[bool] = mapped_column(Boolean, default=True)
+    min_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    requested_target_video_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    resolved_target_video_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    video_availability_json: Mapped[str] = mapped_column(Text, default="[]")
+    settings_json: Mapped[str] = mapped_column(Text, default="{}")
+    is_partial: Mapped[bool] = mapped_column(Boolean, default=False)
+    candidate_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0)
+    ambiguous_rejected_count: Mapped[int] = mapped_column(Integer, default=0)
+    below_min_confidence_count: Mapped[int] = mapped_column(Integer, default=0)
+    compared_count: Mapped[int] = mapped_column(Integer, default=0)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class CrossVideoCandidate(Base):
+    __tablename__ = "cross_video_candidates"
+    __table_args__ = (
+        UniqueConstraint("search_id", "video_id", "identity_profile_id", name="uq_cross_video_candidate_search_target"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    search_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_video_searches.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    video_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    identity_profile_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    identity_key: Mapped[str] = mapped_column(String(64), default="")
+    person_index: Mapped[int] = mapped_column(Integer, default=0)
+    identity_source: Mapped[str] = mapped_column(String(32), default="body")
+    rank: Mapped[int] = mapped_column(Integer, default=0)
+    method: Mapped[str] = mapped_column(String(32), default="face")
+    internal_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    face_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    face_max_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    body_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    supporting_face_pairs: Mapped[int] = mapped_column(Integer, default=0)
+    face_prototypes_used: Mapped[int] = mapped_column(Integer, default=0)
+    retrieval_sources: Mapped[str] = mapped_column(String(64), default="")
+    face_retrieval_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    body_retrieval_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reason: Mapped[str] = mapped_column(String(128), default="")
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    warnings_json: Mapped[str] = mapped_column(Text, default="[]")
+    profile_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    profile_snapshot_json: Mapped[str] = mapped_column(Text, default="{}")
+    review_status: Mapped[str] = mapped_column(String(16), default="unreviewed", index=True)
+    review_note: Mapped[str] = mapped_column(Text, default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    review_updated_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 engine = create_engine(
     f"sqlite:///{DB_PATH}",
     connect_args={"check_same_thread": False},

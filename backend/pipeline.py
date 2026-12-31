@@ -127,6 +127,7 @@ class VisitSegment:
     face_capture_timestamp_sec: float | None = None
     identity_source: str = "body_fallback"
     face_embedding: np.ndarray | None = None
+    face_width_px: int = 0
 
     @property
     def best_bbox(self) -> list[float] | None:
@@ -297,6 +298,7 @@ class FaceCaptureRuntime:
             segment.best_face_quality_score = float(record["best_face_quality_score"])
             segment.face_detection_confidence = float(record["face_detection_confidence"])
             segment.face_capture_timestamp_sec = float(record["face_capture_timestamp_sec"])
+            segment.face_width_px = int(record.get("face_width_px") or 0)
             segment.identity_source = "face"
             embedding = self.embedder.embed_face(
                 frame_bgr=frame_bgr,
@@ -1159,6 +1161,18 @@ def run_pipeline(
     people, segment_lookup, person_crops = cluster_segments(segments, video_id, reid_threshold)
 
     identity_manager = build_identity_profiles(segments, video_id)
+    identity_segment_vectors: dict[int, tuple] = {}
+    for segment in segments:
+        face_vec = segment.face_embedding if (segment.face_available and segment.face_embedding is not None) else None
+        body_vec = segment.reid_embedding if segment.reid_embedding is not None else None
+        if face_vec is None and body_vec is None:
+            continue
+        identity_segment_vectors[int(segment.segment_id)] = (
+            face_vec,
+            body_vec,
+            float(segment.best_face_quality_score or 0.0) if face_vec is not None else 0.0,
+            float(segment.face_width_px or 0),
+        )
     identity_refs = save_embedding_archive(INDEXES_DIR / video_id, identity_manager)
     identity_archive_rel = str(
         (INDEXES_DIR / video_id / EMBEDDING_ARCHIVE_NAME).relative_to(STORAGE_DIR)
@@ -1192,6 +1206,7 @@ def run_pipeline(
         "people": people,
         "segments": segments,
         "identity_profiles": identity_profiles_out,
+        "identity_segment_vectors": identity_segment_vectors,
         "identity_embedding_model": FACE_MODEL_NAME,
         "fps": round(fps, 4),
         "frame_count": frame_count,
