@@ -2,7 +2,10 @@
 
 import json
 import logging
+import os
 import shutil
+import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -19,9 +22,13 @@ from config import (
     FACE_CAPTURE_ENABLED,
     FACE_CROP_PADDING,
     FACE_CROP_SIZE,
+    FACE_DETECTOR_FALLBACK,
+    FACE_DETECTOR_LOG_EVERY,
+    FACE_DETECTOR_NAME,
     FACE_DETECTOR_NMS_THRESHOLD,
     FACE_DETECTOR_SCORE_THRESHOLD,
     FACE_DETECTOR_TOP_K,
+    FACE_DETECTOR_USE_GPU,
     FACE_MAX_CANDIDATES_PER_PERSON,
     FACE_MIN_CONFIDENCE,
     FACE_MIN_HEIGHT_PX,
@@ -31,6 +38,10 @@ from config import (
     FACE_MIN_WIDTH_PX,
     FACE_MODEL_PATH,
     FACE_SAMPLE_INTERVAL_FRAMES,
+    RETINAFACE_INPUT_SIZE,
+    RETINAFACE_MODEL_PATH,
+    SCRFD_INPUT_SIZE,
+    SCRFD_MODEL_PATH,
     INDEXES_DIR,
     LIVE_FLUSH_FRAMES,
     MIN_CROP_SIDE,
@@ -158,10 +169,434 @@ class _ActiveTrack:
     segment: VisitSegment
     last_seen_frame: int
 
+def _face_is_near_frontal(landmarks: list[float] | None, bbox: list[float]) -> bool:
+    """Conservative near-frontal gate using 5-point landmarks (YuNet/SCRFD/RetinaFace)."""
+    if not landmarks or len(landmarks) < 10:
+        return False
+    x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    w = max(1.0, x2 - x1)
+    h = max(1.0, y2 - y1)
+    right_eye, left_eye, nose, right_mouth, left_mouth = [(float(landmarks[i]), float(landmarks[i + 1])) for i in range(0, 10, 2)]
+    eye_mid_x = (left_eye[0] + right_eye[0]) / 2.0
+    eye_mid_y = (left_eye[1] + right_eye[1]) / 2.0
+    mouth_mid_x = (left_mouth[0] + right_mouth[0]) / 2.0
+    eye_span = max(1.0, abs(left_eye[0] - right_eye[0]))
+    nose_offset = abs(nose[0] - eye_mid_x) / eye_span
+    mouth_offset = abs(mouth_mid_x - eye_mid_x) / eye_span
+    eye_tilt = abs(left_eye[1] - right_eye[1]) / max(1.0, h)
+    eye_y = (eye_mid_y - y1) / h
+    nose_y = (nose[1] - y1) / h
+    mouth_y = (((left_mouth[1] + right_mouth[1]) / 2.0) - y1) / h
+    # reject strong profile / heavy roll / implausible landmark layout
+    if nose_offset > 0.35 or mouth_offset > 0.35:
+        return False
+    if eye_tilt > 0.12:
+        return False
+    if not (0.15 <= eye_y <= 0.60 and 0.25 <= nose_y <= 0.78 and 0.45 <= mouth_y <= 0.95):
+        return False
+    return True
+
+
+def _nms_indices(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float, top_k: int) -> list[int]:
+    if boxes.size == 0:
+        return []
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if top_k > 0 and len(keep) >= top_k:
+            break
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(boxes[i, 0], boxes[rest, 0])
+        yy1 = np.maximum(boxes[i, 1], boxes[rest, 1])
+        xx2 = np.minimum(boxes[i, 2], boxes[rest, 2])
+        yy2 = np.minimum(boxes[i, 3], boxes[rest, 3])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        area_i = max(0.0, float(boxes[i, 2] - boxes[i, 0])) * max(0.0, float(boxes[i, 3] - boxes[i, 1]))
+        area_r = np.maximum(0.0, boxes[rest, 2] - boxes[rest, 0]) * np.maximum(0.0, boxes[rest, 3] - boxes[rest, 1])
+        iou = inter / np.maximum(1e-6, area_i + area_r - inter)
+        order = rest[iou <= iou_threshold]
+    return keep
+
+
+def _letterbox_params(shape: tuple[int, int], target_wh: tuple[int, int]) -> tuple[int, int, float]:
+    h, w = shape[:2]
+    tw, th = target_wh
+    im_ratio = h / max(1.0, float(w))
+    model_ratio = th / max(1.0, float(tw))
+    if im_ratio > model_ratio:
+        nh = th
+        nw = max(1, int(round(th / im_ratio)))
+    else:
+        nw = tw
+        nh = max(1, int(round(tw * im_ratio)))
+    scale = nh / float(h) if h > 0 else 1.0
+    return nw, nh, scale
+
+
+def _create_ort_session(model_path: Path, use_gpu: bool):
+    try:
+        import onnxruntime as ort
+    except Exception as exc:
+        raise RuntimeError(f"onnxruntime is not installed ({exc})") from exc
+    providers = ["CPUExecutionProvider"]
+    if use_gpu and "CUDAExecutionProvider" in ort.get_available_providers():
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    sess = ort.InferenceSession(str(model_path), providers=providers)
+    return sess, sess.get_providers()
+
+
+class _OnnxSCRFDDetector:
+    """SCRFD ONNX detector returning YuNet-compatible rows [x,y,w,h, 10 landmark coords, score]."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        score_threshold: float,
+        nms_threshold: float,
+        top_k: int,
+        input_size: int = 640,
+        strides: tuple[int, ...] = (8, 16, 32),
+        num_anchors: int = 2,
+        use_gpu: bool = True,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.score_threshold = float(score_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.top_k = int(top_k)
+        self.input_size = (int(input_size), int(input_size))
+        self.strides = tuple(int(s) for s in strides)
+        self.num_anchors = int(num_anchors)
+        self.session, self.providers = _create_ort_session(self.model_path, use_gpu)
+        inp = self.session.get_inputs()[0]
+        self.input_name = inp.name
+        shape = list(inp.shape or [])
+        self._fixed_hw = None
+        if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int) and shape[2] > 0 and shape[3] > 0:
+            self._fixed_hw = (int(shape[2]), int(shape[3]))
+            self.input_size = (int(shape[3]), int(shape[2]))
+        self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def setInputSize(self, size) -> None:
+        w, h = int(size[0]), int(size[1])
+        if self._fixed_hw is None and w > 0 and h > 0:
+            self.input_size = (w, h)
+
+    def _anchors(self, stride: int, th: int, tw: int) -> np.ndarray:
+        key = (int(stride), int(th), int(tw))
+        cached = self._anchor_cache.get(key)
+        if cached is not None:
+            return cached
+        fm_h = max(1, th // stride)
+        fm_w = max(1, tw // stride)
+        centers = np.stack(np.mgrid[:fm_h:1, :fm_w:1][::-1], axis=-1).astype(np.float32)
+        centers = (centers * stride).reshape((-1, 2))
+        if self.num_anchors > 1:
+            centers = np.stack([centers] * self.num_anchors, axis=1).reshape((-1, 2))
+        self._anchor_cache[key] = centers
+        return centers
+
+    def detect(self, image: np.ndarray):
+        import cv2
+
+        if image is None or image.size == 0:
+            return 0, None
+        ih, iw = image.shape[:2]
+        if self._fixed_hw is not None:
+            th, tw = self._fixed_hw
+        else:
+            unit = max(self.strides)
+            tw = max(64, int(np.ceil(iw / unit) * unit))
+            th = max(64, int(np.ceil(ih / unit) * unit))
+        nw, nh, scale = _letterbox_params((ih, iw), (tw, th))
+        det_img = np.zeros((th, tw, 3), dtype=np.float32)
+        resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        det_img[:nh, :nw, :] = resized
+        blob = (det_img - 127.5) / 128.0
+        blob = np.transpose(blob, (2, 0, 1))[None].astype(np.float32)
+
+        outputs = self.session.run(None, {self.input_name: blob})
+        fmc = len(self.strides)
+        has_kps = len(outputs) >= fmc * 3
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
+        all_kps: list[np.ndarray] = []
+        for idx, stride in enumerate(self.strides):
+            scores = np.asarray(outputs[idx], dtype=np.float32).reshape(-1)
+            if scores.size == 0:
+                continue
+            if float(scores.min()) < 0.0 or float(scores.max()) > 1.0:
+                scores = 1.0 / (1.0 + np.exp(-scores))
+            pos = np.nonzero(scores >= self.score_threshold)[0]
+            if pos.size == 0:
+                continue
+            anchors = self._anchors(stride, th, tw)
+            if anchors.shape[0] != scores.shape[0]:
+                if scores.shape[0] < anchors.shape[0]:
+                    anchors = anchors[:scores.shape[0]]
+                else:
+                    continue
+            preds = np.asarray(outputs[idx + fmc], dtype=np.float32).reshape(-1, 4)[pos] * stride
+            anc = anchors[pos]
+            cx, cy = anc[:, 0], anc[:, 1]
+            x1 = cx - preds[:, 0]
+            y1 = cy - preds[:, 1]
+            x2 = cx + preds[:, 2]
+            y2 = cy + preds[:, 3]
+            boxes = np.stack([x1, y1, x2, y2], axis=1)
+            all_boxes.append(boxes)
+            all_scores.append(scores[pos])
+            if has_kps:
+                kp = np.asarray(outputs[idx + fmc * 2], dtype=np.float32).reshape(-1, 10)[pos] * stride
+                kps = np.empty_like(kp)
+                for j in range(5):
+                    kps[:, 2 * j] = kp[:, 2 * j] + cx
+                    kps[:, 2 * j + 1] = kp[:, 2 * j + 1] + cy
+                all_kps.append(kps)
+
+        if not all_boxes:
+            return 0, None
+        boxes = np.concatenate(all_boxes, axis=0)
+        scores = np.concatenate(all_scores, axis=0)
+        kps = np.concatenate(all_kps, axis=0) if has_kps and len(all_kps) == len(all_boxes) else None
+        keep = _nms_indices(boxes, scores, self.nms_threshold, self.top_k)
+        if not keep:
+            return 0, None
+        boxes = boxes[keep] / max(scale, 1e-6)
+        scores = scores[keep]
+        if kps is not None:
+            kps = kps[keep] / max(scale, 1e-6)
+        faces: list[list[float]] = []
+        for i, (x1, y1, x2, y2) in enumerate(boxes):
+            fx = float(np.clip(x1, 0.0, float(iw)))
+            fy = float(np.clip(y1, 0.0, float(ih)))
+            fw = max(0.0, float(min(float(iw), x2) - fx))
+            fh = max(0.0, float(min(float(ih), y2) - fy))
+            if fw < 1.0 or fh < 1.0:
+                continue
+            lm = kps[i].tolist() if kps is not None else [0.0] * 10
+            faces.append([fx, fy, fw, fh, *[float(v) for v in lm[:10]], float(scores[i])])
+        if not faces:
+            return 0, None
+        return 1, np.asarray(faces, dtype=np.float32)
+
+
+class _OnnxRetinaFaceDetector:
+    """RetinaFace ONNX detector (mean-subtracted BGR + variance-decoded anchors)."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        score_threshold: float,
+        nms_threshold: float,
+        top_k: int,
+        input_size: int = 640,
+        strides: tuple[int, ...] = (8, 16, 32),
+        min_sizes: tuple[tuple[int, ...], ...] = ((16, 32), (64, 128), (256, 512)),
+        use_gpu: bool = True,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.score_threshold = float(score_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.top_k = int(top_k)
+        self.strides = tuple(int(s) for s in strides)
+        self.min_sizes = tuple(tuple(int(v) for v in group) for group in min_sizes)
+        self.input_size = (int(input_size), int(input_size))
+        self.session, self.providers = _create_ort_session(self.model_path, use_gpu)
+        inp = self.session.get_inputs()[0]
+        self.input_name = inp.name
+        shape = list(inp.shape or [])
+        self._fixed_hw = None
+        if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int) and shape[2] > 0 and shape[3] > 0:
+            self._fixed_hw = (int(shape[2]), int(shape[3]))
+            self.input_size = (int(shape[3]), int(shape[2]))
+        self._prior_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+    def setInputSize(self, size) -> None:
+        w, h = int(size[0]), int(size[1])
+        if self._fixed_hw is None and w > 0 and h > 0:
+            self.input_size = (w, h)
+
+    def _priors(self, th: int, tw: int) -> tuple[np.ndarray, np.ndarray]:
+        key = (int(th), int(tw))
+        cached = self._prior_cache.get(key)
+        if cached is not None:
+            return cached
+        all_priors = []
+        counts = []
+        for stride, mins in zip(self.strides, self.min_sizes):
+            fm_h = max(1, th // stride)
+            fm_w = max(1, tw // stride)
+            cnt = fm_h * fm_w * len(mins)
+            counts.append(cnt)
+            xs = np.arange(fm_w, dtype=np.float32)
+            ys = np.arange(fm_h, dtype=np.float32)
+            yy, xx = np.meshgrid(ys, xs, indexing="ij")
+            cx = (xx.reshape(-1)[:, None] + 0.5) * stride
+            cy = (yy.reshape(-1)[:, None] + 0.5) * stride
+            n_cells = cx.shape[0]
+            m_arr = np.asarray(mins, dtype=np.float32)[None, :]
+            cx_rep = np.repeat(cx, len(mins), axis=1).reshape(-1)
+            cy_rep = np.repeat(cy, len(mins), axis=1).reshape(-1)
+            m_rep = np.tile(m_arr, (n_cells, 1)).reshape(-1)
+            all_priors.append(np.stack([cx_rep, cy_rep, m_rep, m_rep], axis=1))
+        priors = np.concatenate(all_priors, axis=0)
+        prior_sizes = np.array(counts, dtype=np.int64)
+        self._prior_cache[key] = (priors, prior_sizes)
+        return priors, prior_sizes
+
+    @staticmethod
+    def _conf_scores(raw: np.ndarray) -> np.ndarray:
+        if raw.ndim == 3 and raw.shape[-1] == 2:
+            a = raw[..., 0].astype(np.float32)
+            b = raw[..., 1].astype(np.float32)
+            if np.all((a >= 0.0) & (a <= 1.0)) and np.all((b >= 0.0) & (b <= 1.0)):
+                return b
+            e0, e1 = np.exp(a - np.maximum(a, b)), np.exp(b - np.maximum(a, b))
+            return (e1 / np.maximum(1e-8, e0 + e1)).reshape(-1)
+        vals = raw.reshape(-1).astype(np.float32)
+        if vals.min() < 0.0 or vals.max() > 1.0:
+            vals = 1.0 / (1.0 + np.exp(-vals))
+        return vals
+
+    def detect(self, image: np.ndarray):
+        import cv2
+
+        if image is None or image.size == 0:
+            return 0, None
+        ih, iw = image.shape[:2]
+        if self._fixed_hw is not None:
+            th, tw = self._fixed_hw
+        else:
+            unit = max(self.strides)
+            tw = max(64, int(np.ceil(iw / unit) * unit))
+            th = max(64, int(np.ceil(ih / unit) * unit))
+        nw, nh, scale = _letterbox_params((ih, iw), (tw, th))
+        det_img = np.zeros((th, tw, 3), dtype=np.float32)
+        resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        det_img[:nh, :nw, :] = resized
+        blob = det_img - np.array([104.0, 117.0, 123.0], dtype=np.float32)
+        blob = np.transpose(blob, (2, 0, 1))[None].astype(np.float32)
+
+        outputs = self.session.run(None, {self.input_name: blob})
+        loc_outs = [np.asarray(o, dtype=np.float32) for o in outputs if np.asarray(o).shape[-1] in (4, 14)]
+        conf_outs = [np.asarray(o, dtype=np.float32) for o in outputs if np.asarray(o).shape[-1] not in (4, 14)]
+        if not loc_outs or not conf_outs:
+            return 0, None
+        priors, _ = self._priors(th, tw)
+        if len(loc_outs) == 1 and len(conf_outs) == 1:
+            locs = loc_outs[0].reshape(-1, loc_outs[0].shape[-1])
+            conf = self._conf_scores(conf_outs[0])
+        else:
+            loc_list: list[np.ndarray] = []
+            conf_list: list[np.ndarray] = []
+            used_conf: set[int] = set()
+            for loc_o in loc_outs:
+                arr = loc_o.reshape(-1, loc_o.shape[-1])
+                best_j = None
+                for j, co in enumerate(conf_outs):
+                    if j in used_conf:
+                        continue
+                    if self._conf_scores(co).shape[0] == arr.shape[0]:
+                        best_j = j
+                        break
+                if best_j is None:
+                    loc_list = []
+                    break
+                used_conf.add(best_j)
+                loc_list.append(arr)
+                conf_list.append(self._conf_scores(conf_outs[best_j]))
+            if loc_list and len(loc_list) == len(self.strides) and len(loc_list) > 1:
+                priors_all = []
+                for idx, arr in enumerate(loc_list):
+                    stride = self.strides[idx]
+                    mins = self.min_sizes[idx]
+                    fm_h, fm_w = max(1, th // stride), max(1, tw // stride)
+                    cx = ((np.arange(fm_w, dtype=np.float32) + 0.5) * stride)
+                    cy = ((np.arange(fm_h, dtype=np.float32) + 0.5) * stride)
+                    yy, xx = np.meshgrid(cy, cx, indexing="ij")
+                    n_cells = xx.size
+                    cx_rep = np.repeat(xx.reshape(-1)[:, None], len(mins), axis=1).reshape(-1)
+                    cy_rep = np.repeat(yy.reshape(-1)[:, None], len(mins), axis=1).reshape(-1)
+                    m_rep = np.tile(np.asarray(mins, dtype=np.float32), n_cells)
+                    p_arr = np.stack([cx_rep, cy_rep, m_rep, m_rep], axis=1)
+                    priors_all.append(p_arr)
+                if all(p.shape[0] == a.shape[0] for p, a in zip(priors_all, loc_list)):
+                    priors = np.concatenate(priors_all, axis=0)
+                locs = np.concatenate(loc_list, axis=0)
+                conf = np.concatenate(conf_list, axis=0)
+            else:
+                locs = np.concatenate([o.reshape(-1, o.shape[-1]) for o in loc_outs], axis=0)
+                conf = np.concatenate([self._conf_scores(c) for c in conf_outs], axis=0)
+        if conf.shape[0] != locs.shape[0] or priors.shape[0] != locs.shape[0]:
+            return 0, None
+        pos = np.nonzero(conf >= self.score_threshold)[0]
+        if pos.size == 0:
+            return 0, None
+        loc = locs[pos]
+        pr = priors[pos]
+        variances = (0.1, 0.2)
+        cx = pr[:, 0] + loc[:, 0] * variances[0] * pr[:, 2]
+        cy = pr[:, 1] + loc[:, 1] * variances[0] * pr[:, 3]
+        bw = pr[:, 2] * np.exp(loc[:, 2] * variances[1])
+        bh = pr[:, 3] * np.exp(loc[:, 3] * variances[1])
+        boxes = np.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], axis=1)
+        kps = None
+        if loc.shape[1] >= 14:
+            kps = np.zeros((pos.size, 10), dtype=np.float32)
+            for j in range(5):
+                kps[:, 2 * j] = pr[:, 0] + loc[:, 4 + 2 * j] * variances[0] * pr[:, 2]
+                kps[:, 2 * j + 1] = pr[:, 1] + loc[:, 5 + 2 * j] * variances[0] * pr[:, 3]
+        sc = conf[pos]
+        keep = _nms_indices(boxes, sc, self.nms_threshold, self.top_k)
+        if not keep:
+            return 0, None
+        boxes = boxes[keep] / max(scale, 1e-6)
+        sc = sc[keep]
+        if kps is not None:
+            kps = kps[keep] / max(scale, 1e-6)
+        faces: list[list[float]] = []
+        for i, (x1, y1, x2, y2) in enumerate(boxes):
+            fx = float(np.clip(x1, 0.0, float(iw)))
+            fy = float(np.clip(y1, 0.0, float(ih)))
+            fw = max(0.0, float(min(float(iw), x2) - fx))
+            fh = max(0.0, float(min(float(ih), y2) - fy))
+            if fw < 1.0 or fh < 1.0:
+                continue
+            lm = kps[i].tolist() if kps is not None else [0.0] * 10
+            faces.append([fx, fy, fw, fh, *[float(v) for v in lm[:10]], float(sc[i])])
+        if not faces:
+            return 0, None
+        return 1, np.asarray(faces, dtype=np.float32)
+
+
 class FaceCaptureRuntime:
     def __init__(self) -> None:
         self.enabled = bool(FACE_CAPTURE_ENABLED)
-        self.model_path = Path(FACE_MODEL_PATH)
+        self.requested_detector = (os.getenv("FACE_DETECTOR", FACE_DETECTOR_NAME) or "SCRFD").strip().upper() or "SCRFD"
+        self.fallback_detector = (os.getenv("FACE_DETECTOR_FALLBACK", FACE_DETECTOR_FALLBACK) or "YUNET").strip().upper()
+        self.detector_name = self.requested_detector
+        self.active_detector_name = "none"
+        self.model_path = Path(os.getenv("YUNET_MODEL_PATH", str(FACE_MODEL_PATH)))
+        self.scrfd_model_path = Path(os.getenv("SCRFD_MODEL_PATH", str(SCRFD_MODEL_PATH)))
+        self.retinaface_model_path = Path(os.getenv("RETINAFACE_MODEL_PATH", str(RETINAFACE_MODEL_PATH)))
+        self.use_gpu = os.getenv("FACE_DETECTOR_USE_GPU", "1" if FACE_DETECTOR_USE_GPU else "0").strip().lower() not in {"0", "false", "no", "off"}
+        self.log_every = max(1, int(os.getenv("FACE_DETECTOR_LOG_EVERY", str(FACE_DETECTOR_LOG_EVERY))))
+        self.last_inference_ms = 0.0
+        self._providers_label = "opencv"
+        self._metrics = {
+            "evals": 0,
+            "infer_calls": 0,
+            "latency_sum_ms": 0.0,
+            "latency_max_ms": 0.0,
+            "raw_faces": 0,
+            "frontal_pass": 0,
+            "saved_faces": 0,
+            "rejects": Counter(),
+        }
         self._detector = None
         self._load_attempted = False
         self._warned_missing = False
@@ -182,24 +617,13 @@ class FaceCaptureRuntime:
         )
         self.embedder = FaceEmbedder(FACE_EMBEDDING_MODEL_PATH)
 
-    def _ensure_detector(self):
+    def _build_detector(self, name: str):
         import cv2
 
-        if not self.enabled:
-            return None
-        if self._detector is not None or self._load_attempted:
-            return self._detector
-        self._load_attempted = True
-        if not self.model_path.exists():
-            if not self._warned_missing:
-                logger.warning(
-                    "Face capture disabled: model not found at %s (body fallback remains active)",
-                    self.model_path,
-                )
-                self._warned_missing = True
-            return None
-        try:
-            self._detector = cv2.FaceDetectorYN.create(
+        if name == "YUNET":
+            if not self.model_path.exists():
+                raise FileNotFoundError(f"model not found at {self.model_path}")
+            det = cv2.FaceDetectorYN.create(
                 str(self.model_path),
                 "",
                 (320, 320),
@@ -207,12 +631,78 @@ class FaceCaptureRuntime:
                 float(FACE_DETECTOR_NMS_THRESHOLD),
                 int(FACE_DETECTOR_TOP_K),
             )
-        except Exception as exc:
-            if not self._warned_error:
-                logger.warning("Face detector unavailable (%s); body fallback remains active", exc)
-                self._warned_error = True
-            self._detector = None
-        return self._detector
+            return det, str(self.model_path), "opencv-cpu"
+        if name == "SCRFD":
+            if not self.scrfd_model_path.exists():
+                raise FileNotFoundError(f"model not found at {self.scrfd_model_path}")
+            det = _OnnxSCRFDDetector(
+                self.scrfd_model_path,
+                float(FACE_DETECTOR_SCORE_THRESHOLD),
+                float(FACE_DETECTOR_NMS_THRESHOLD),
+                int(FACE_DETECTOR_TOP_K),
+                input_size=SCRFD_INPUT_SIZE,
+                use_gpu=self.use_gpu,
+            )
+            return det, str(self.scrfd_model_path), "/".join(det.providers)
+        if name == "RETINAFACE":
+            if not self.retinaface_model_path.exists():
+                raise FileNotFoundError(f"model not found at {self.retinaface_model_path}")
+            det = _OnnxRetinaFaceDetector(
+                self.retinaface_model_path,
+                float(FACE_DETECTOR_SCORE_THRESHOLD),
+                float(FACE_DETECTOR_NMS_THRESHOLD),
+                int(FACE_DETECTOR_TOP_K),
+                input_size=RETINAFACE_INPUT_SIZE,
+                use_gpu=self.use_gpu,
+            )
+            return det, str(self.retinaface_model_path), "/".join(det.providers)
+        raise ValueError(f"unsupported face detector '{name}' (expected SCRFD, YUNET, or RETINAFACE)")
+
+    def _ensure_detector(self):
+        if not self.enabled:
+            return None
+        if self._detector is not None or self._load_attempted:
+            return self._detector
+        self._load_attempted = True
+        order: list[str] = []
+        for candidate in (self.requested_detector, self.fallback_detector):
+            c = (candidate or "").strip().upper()
+            if c and c != "NONE" and c not in order:
+                order.append(c)
+        last_exc: Exception | None = None
+        for idx, name in enumerate(order):
+            try:
+                det, model_path_str, providers = self._build_detector(name)
+                self._detector = det
+                self.detector_name = name
+                self.active_detector_name = name
+                self._providers_label = providers
+                if idx > 0:
+                    logger.warning(
+                        "Face detector fallback active: requested=%s active=%s model=%s execution=%s reason=%s",
+                        self.requested_detector, name, model_path_str, providers, last_exc,
+                    )
+                else:
+                    logger.info(
+                        "Face detector selected: active=%s model=%s execution=%s gpu_requested=%s",
+                        name, model_path_str, providers, self.use_gpu,
+                    )
+                return self._detector
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Face detector %s unavailable (%s)%s",
+                    name, exc, "; trying fallback" if idx + 1 < len(order) else "",
+                )
+        if not self._warned_missing:
+            logger.warning(
+                "Face capture disabled: no configured face detector available (requested=%s fallback=%s); body fallback remains active",
+                self.requested_detector, self.fallback_detector,
+            )
+            self._warned_missing = True
+        self._detector = None
+        self.active_detector_name = "none"
+        return None
 
     def detect(self, frame_bgr: np.ndarray) -> list[FaceCandidate]:
         detector = self._ensure_detector()
@@ -220,8 +710,19 @@ class FaceCaptureRuntime:
             return []
         height, width = frame_bgr.shape[:2]
         detector.setInputSize((width, height))
+        t0 = time.perf_counter()
         _, faces = detector.detect(frame_bgr)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_inference_ms = latency_ms
+        m = self._metrics
+        m["infer_calls"] += 1
+        m["latency_sum_ms"] += latency_ms
+        m["latency_max_ms"] = max(float(m["latency_max_ms"]), latency_ms)
         candidates: list[FaceCandidate] = []
+        if faces is not None:
+            m["raw_faces"] += len(faces)
+        if m["infer_calls"] % self.log_every == 0:
+            self._log_metrics_summary(width, height)
         if faces is None:
             return candidates
         for row in faces:
@@ -240,6 +741,31 @@ class FaceCaptureRuntime:
             candidates.append(FaceCandidate(bbox=[x1, y1, x2, y2], confidence=conf, landmarks=landmarks))
         candidates.sort(key=lambda c: c.confidence, reverse=True)
         return candidates
+
+    def _log_metrics_summary(self, roi_w: int = 0, roi_h: int = 0) -> None:
+        m = self._metrics
+        calls = max(1, int(m["infer_calls"]))
+        mean_ms = float(m["latency_sum_ms"]) / calls
+        logger.info(
+            "face_detector_metrics detector=%s requested=%s providers=%s infer_calls=%d "
+            "last_latency_ms=%.2f mean_latency_ms=%.2f max_latency_ms=%.2f last_roi=%dx%d "
+            "raw_faces=%d frontal_pass=%d saved_faces=%d reject_reasons=%s",
+            self.active_detector_name, self.requested_detector, self._providers_label,
+            m["infer_calls"], self.last_inference_ms, mean_ms, m["latency_max_ms"],
+            roi_w, roi_h, m["raw_faces"], m["frontal_pass"], m["saved_faces"],
+            dict(m["rejects"]),
+        )
+
+    def _maybe_log_gate_window(self) -> None:
+        if self._metrics["evals"] > 0 and self._metrics["evals"] % self.log_every == 0:
+            self._log_metrics_summary()
+
+    def _record_reject(self, reason: str, track_id: int, frame_idx: int, count: int = 1) -> None:
+        self._metrics["rejects"][reason] += int(count)
+        logger.debug(
+            "face_gate_reject detector=%s track=%s frame=%s reason=%s count=%s",
+            self.active_detector_name, track_id, frame_idx, reason, count,
+        )
 
     def consider(
         self,
@@ -278,7 +804,20 @@ class FaceCaptureRuntime:
                 ]
             else:
                 candidates = self.detect(frame_bgr)
+            self._metrics["evals"] += 1
             if not candidates:
+                self._record_reject("no_face_candidates", track_id, frame_idx)
+                self._maybe_log_gate_window()
+                return
+            # Keep only clear, near-frontal faces for identity-grade crops/embeddings.
+            pre_frontal = len(candidates)
+            candidates = [c for c in candidates if _face_is_near_frontal(c.landmarks, c.bbox)]
+            rejected_frontal = pre_frontal - len(candidates)
+            if rejected_frontal:
+                self._record_reject("pose_frontality_gate", track_id, frame_idx, count=rejected_frontal)
+            self._metrics["frontal_pass"] += len(candidates)
+            if not candidates:
+                self._maybe_log_gate_window()
                 return
             face_path = face_dir / f"segment_{segment.segment_id}_face.jpg"
             saved, record, _assessment = self.selector.consider(
@@ -292,7 +831,16 @@ class FaceCaptureRuntime:
                 path=face_path,
             )
             if not saved or not record:
+                if _assessment is None:
+                    self._record_reject("no_face_matching_person_roi", track_id, frame_idx)
+                elif not _assessment.accepted:
+                    for reason in (_assessment.reasons or ["quality_rejected"]):
+                        self._record_reject(reason, track_id, frame_idx)
+                else:
+                    self._record_reject("quality_delta_not_improved", track_id, frame_idx)
+                self._maybe_log_gate_window()
                 return
+            self._metrics["saved_faces"] += 1
             segment.face_available = True
             segment.best_face_crop_path = str(face_path.relative_to(STORAGE_DIR)).replace("\\", "/")
             segment.best_face_quality_score = float(record["best_face_quality_score"])

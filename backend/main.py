@@ -205,6 +205,8 @@ class PersonOut(BaseModel):
     person_index: int = 0
     label: str
     crop_url: str
+    face_thumb_url: str = ""
+    identity_source: str = "body_fallback"
     description: str
     total_visits: int
     total_dwell_sec: float
@@ -354,6 +356,8 @@ class SearchHit(BaseModel):
     score: float
     jump_to_timestamps: list[float]
     best_match_visit: float | None = None
+    match_source: str = "body"
+    debug_scores: dict[str, float | str | None] = {}
 
 
 class TextSearchRequest(BaseModel):

@@ -302,6 +302,104 @@ class IdentityProfileManager:
         ends = [a.exit_sec for a in p.appearances]
         return (min(starts), max(ends)) if starts else (p.first_seen_sec, p.last_seen_sec)
 
+    def _profile_has_track(self, profile: IdentityProfileRecord, raw_track_id: int) -> bool:
+        return any(int(a.raw_track_id) == int(raw_track_id) for a in profile.appearances)
+
+    def _can_merge_profiles(self, src: IdentityProfileRecord, dst: IdentityProfileRecord) -> tuple[bool, MatchDecision]:
+        for a in src.appearances:
+            for b in dst.appearances:
+                if _temporal_overlap(a.entry_sec, a.exit_sec, b.entry_sec, b.exit_sec) > self.cfg.max_temporal_overlap_sec:
+                    return False, MatchDecision(False, False, "none", 0.0, None, None, "temporal_conflict")
+        f_sim = cosine_similarity(src.face_embedding, dst.face_embedding)
+        if src.face_embedding is not None:
+            for proto in self._face_prototypes.get(dst.identity_key, ()):
+                ps = cosine_similarity(src.face_embedding, proto)
+                if ps is not None and (f_sim is None or ps > f_sim):
+                    f_sim = ps
+        b_sim = cosine_similarity(src.body_embedding, dst.body_embedding)
+        q = max(float(src.best_face_quality_score or 0.0), float(dst.best_face_quality_score or 0.0))
+        decision = decide_hybrid_match(f_sim, b_sim, q, self.cfg)
+        if decision.matched:
+            return True, decision
+        if f_sim is not None and f_sim >= self.cfg.face_strong_threshold:
+            return True, MatchDecision(True, False, "face", float(f_sim), f_sim, b_sim, "strong_face_canonical_merge")
+        if f_sim is None and b_sim is not None and b_sim >= self.cfg.body_match_threshold:
+            return True, MatchDecision(True, False, "body", float(b_sim), None, b_sim, "body_canonical_merge")
+        return False, decision
+
+    def _merge_profile_into(self, src: IdentityProfileRecord, dst: IdentityProfileRecord, decision: MatchDecision) -> None:
+        if src is dst or src not in self.profiles:
+            return
+        for app in list(src.appearances):
+            if any(a.segment_id == app.segment_id for a in dst.appearances):
+                continue
+            moved = IdentityAppearance(
+                segment_id=int(app.segment_id),
+                raw_track_id=int(app.raw_track_id),
+                entry_sec=float(app.entry_sec),
+                exit_sec=float(app.exit_sec),
+                duration_sec=float(app.duration_sec),
+                best_crop_path=app.best_crop_path,
+                face_crop_path=app.face_crop_path,
+                match_method=decision.method if decision.method != "none" else app.match_method,
+                match_confidence=max(float(app.match_confidence or 0.0), float(decision.confidence or 0.0)),
+                face_similarity=app.face_similarity if app.face_similarity is not None else decision.face_similarity,
+                body_similarity=app.body_similarity if app.body_similarity is not None else decision.body_similarity,
+            )
+            dst.appearances.append(moved)
+            self.segment_to_profile[int(moved.segment_id)] = dst.identity_key
+            self.segment_decisions[int(moved.segment_id)] = decision
+        if src.body_embedding is not None:
+            if dst.body_embedding is None:
+                dst.body_embedding = l2_normalize(src.body_embedding)
+                dst.best_body_crop_path = dst.best_body_crop_path or src.best_body_crop_path
+                dst.body_sample_count = max(1, int(src.body_sample_count or 1))
+            else:
+                n = max(1, int(dst.body_sample_count or 1))
+                m = max(1, int(src.body_sample_count or 1))
+                dst.body_embedding = l2_normalize((dst.body_embedding * n + l2_normalize(src.body_embedding) * m) / (n + m))
+                dst.body_sample_count = n + m
+                if not dst.best_body_crop_path:
+                    dst.best_body_crop_path = src.best_body_crop_path
+        if src.face_embedding is not None:
+            if dst.face_embedding is None or float(src.best_face_quality_score or 0.0) >= float(dst.best_face_quality_score or 0.0):
+                dst.face_embedding = l2_normalize(src.face_embedding)
+                dst.best_face_quality_score = max(float(dst.best_face_quality_score or 0.0), float(src.best_face_quality_score or 0.0))
+                if src.best_face_crop_path:
+                    dst.best_face_crop_path = src.best_face_crop_path
+            protos = self._face_prototypes.setdefault(dst.identity_key, [])
+            for p in self._face_prototypes.get(src.identity_key, []):
+                pn = l2_normalize(p)
+                if not any(float(np.dot(pn, e)) > 0.995 for e in protos):
+                    protos.append(pn)
+            src_proto = l2_normalize(src.face_embedding)
+            if not any(float(np.dot(src_proto, e)) > 0.995 for e in protos):
+                protos.append(src_proto)
+            if len(protos) > 8:
+                del protos[:-8]
+        self._refresh_aggregates(dst)
+        self._face_prototypes.pop(src.identity_key, None)
+        if src in self.profiles:
+            self.profiles.remove(src)
+
+    def merge_duplicate_profiles(self) -> None:
+        merged = True
+        while merged:
+            merged = False
+            ordered = sorted(self.profiles, key=lambda p: (-(1 if p.face_embedding is not None else 0), -len(p.appearances), p.person_index))
+            for i, dst in enumerate(ordered):
+                for src in ordered[i + 1:]:
+                    if src not in self.profiles or dst not in self.profiles:
+                        continue
+                    ok, decision = self._can_merge_profiles(src, dst)
+                    if not ok:
+                        continue
+                    self._merge_profile_into(src, dst, decision)
+                    merged = True
+                    break
+                if merged:
+                    break
+
     def associate_segment(
         self,
         *,
@@ -319,15 +417,21 @@ class IdentityProfileManager:
         face_emb = l2_normalize(face_embedding) if face_embedding is not None and face_quality >= self.cfg.face_quality_min else None
         body_emb = l2_normalize(body_embedding) if body_embedding is not None else None
 
+        # Canonical identity rule: same raw track must never mint a second identity.
+        same_track_profiles = [p for p in self.profiles if self._profile_has_track(p, raw_track_id)]
+        forced_profile = sorted(same_track_profiles, key=lambda p: (-len(p.appearances), p.person_index))[0] if same_track_profiles else None
+
         candidates: list[tuple[float, IdentityProfileRecord, MatchDecision]] = []
         any_ambiguous = False
         for profile in self.profiles:
+            if forced_profile is not None and profile is not forced_profile:
+                continue
             overlap = max(
                 (_temporal_overlap(entry_sec, exit_sec, a.entry_sec, a.exit_sec) for a in profile.appearances),
                 default=0.0,
             )
             # Two tracks seen simultaneously for long cannot be the same physical person.
-            if overlap > self.cfg.max_temporal_overlap_sec:
+            if overlap > self.cfg.max_temporal_overlap_sec and forced_profile is None:
                 continue
             # Do not pull segment into profile window if far inside another profile's contiguous window.
             f_sim = cosine_similarity(face_emb, profile.face_embedding)
@@ -341,12 +445,21 @@ class IdentityProfileManager:
             decision = decide_hybrid_match(f_sim, b_sim, q, self.cfg)
             if decision.matched:
                 candidates.append((decision.confidence, profile, decision))
-            elif decision.ambiguous:
+            elif decision.ambiguous and forced_profile is None:
                 any_ambiguous = True
 
         chosen_profile = None
         chosen_decision = None
-        if candidates:
+        if forced_profile is not None:
+            chosen_profile = forced_profile
+            if candidates:
+                chosen_decision = candidates[0][2]
+                chosen_decision = MatchDecision(True, False, "track_continuity", max(1.0, chosen_decision.confidence), chosen_decision.face_similarity, chosen_decision.body_similarity, "same_track_continuity")
+            else:
+                f_sim = cosine_similarity(face_emb, forced_profile.face_embedding)
+                b_sim = cosine_similarity(body_emb, forced_profile.body_embedding)
+                chosen_decision = MatchDecision(True, False, "track_continuity", 1.0, f_sim, b_sim, "same_track_continuity")
+        elif candidates:
             candidates.sort(key=lambda item: item[0], reverse=True)
             # Ambiguity guard: top-2 different profiles nearly tied -> do not force assignment.
             if len(candidates) >= 2 and (candidates[0][0] - candidates[1][0]) < self.cfg.ambiguity_margin:
@@ -383,8 +496,11 @@ class IdentityProfileManager:
                 profile.best_face_quality_score = round(float(face_quality), 4)
             if face_emb is not None:
                 bank = self._face_prototypes.setdefault(profile.identity_key, [])
-                if len(bank) < 8:
-                    bank.append(face_emb)
+                pn = l2_normalize(face_emb)
+                if not any(float(np.dot(pn, e)) > 0.995 for e in bank):
+                    bank.append(pn)
+                if len(bank) > 8:
+                    del bank[:-8]
             if body_emb is not None:
                 if profile.body_embedding is None:
                     profile.body_embedding = body_emb
@@ -394,9 +510,13 @@ class IdentityProfileManager:
                     n = max(1, profile.body_sample_count)
                     profile.body_embedding = l2_normalize((profile.body_embedding * n + body_emb) / (n + 1))
                     profile.body_sample_count = n + 1
+            if best_crop_path and not profile.best_body_crop_path:
+                profile.best_body_crop_path = best_crop_path
             self._refresh_aggregates(profile)
             self.segment_to_profile[int(segment_id)] = profile.identity_key
             self.segment_decisions[int(segment_id)] = decision
+            # If a body_fallback profile just gained strong face evidence, merge into canonical face identity.
+            self.merge_duplicate_profiles()
             return profile, decision
 
         # Create a separate identity profile (conservative: never force uncertain merges).
@@ -450,6 +570,7 @@ class IdentityProfileManager:
             self._face_prototypes[key] = [face_emb]
         self.segment_to_profile[int(segment_id)] = profile.identity_key
         self.segment_decisions[int(segment_id)] = decision
+        self.merge_duplicate_profiles()
         return profile, decision
 
     def to_summary_list(self) -> list[dict]:

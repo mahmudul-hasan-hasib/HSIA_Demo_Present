@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -59,6 +60,15 @@ FACE_MIN_QUALITY_DELTA = 0.01
 FACE_CROP_PADDING = 0.18
 FACE_CROP_SIZE = (160, 160)
 FACE_MAX_CANDIDATES_PER_PERSON = 3
+# Selectable face detector backend: SCRFD (default) | YUNET | RETINAFACE
+FACE_DETECTOR_NAME = os.getenv("FACE_DETECTOR", "SCRFD").strip().upper() or "SCRFD"
+FACE_DETECTOR_FALLBACK = os.getenv("FACE_DETECTOR_FALLBACK", "YUNET").strip().upper()
+SCRFD_MODEL_PATH = Path(os.getenv("SCRFD_MODEL_PATH", str(MODELS_DIR / "scrfd_2.5g_bnkps.onnx")))
+SCRFD_INPUT_SIZE = int(os.getenv("SCRFD_INPUT_SIZE", "640"))
+RETINAFACE_MODEL_PATH = Path(os.getenv("RETINAFACE_MODEL_PATH", str(MODELS_DIR / "retinaface_r50.onnx")))
+RETINAFACE_INPUT_SIZE = int(os.getenv("RETINAFACE_INPUT_SIZE", "640"))
+FACE_DETECTOR_USE_GPU = os.getenv("FACE_DETECTOR_USE_GPU", "1").strip().lower() not in {"0", "false", "no", "off"}
+FACE_DETECTOR_LOG_EVERY = max(1, int(os.getenv("FACE_DETECTOR_LOG_EVERY", "10")))
 
 # Identity profiles & hybrid face/body Re-ID (Stage 2)
 FACE_EMBEDDING_MODEL_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
