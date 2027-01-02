@@ -1,53 +1,62 @@
-# VigilAI
+# Regnox
 
-VigilAI is a local CCTV video analytics application for reviewing uploaded footage. It detects and tracks people, groups appearances into visits, summarizes dwell time, and supports text- and image-based search within an indexed video.
+![Regnox logo](frontend/public/regnox-logo.png)
+
+Regnox is a local CCTV video analytics application. Upload and review footage, inspect people and visits, search within videos, build persistent identity profiles, and discover possible matches across videos.
+
+> Detection, appearance similarity, and cross-video results are estimates. Cross-video results are candidates for human review; the application does not verify real-world identity or automatically merge identities.
 
 ## Features
 
-- Upload FFmpeg-readable video formats, including MP4, MKV, AVI, MOV, and WebM, and monitor processing status.
-- Review detected people, visits, bounding boxes, and dwell-time summaries.
-- Search an indexed video using a reference image or a text description.
-- Watch browser-compatible video with live detection overlays while indexing, then browse person crops in the web interface.
+- Upload video files that the installed FFmpeg build can decode, including common formats such as MP4, MKV, AVI, MOV, and WebM.
+- Convert uploads to browser-compatible H.264 MP4 and view a live processing preview with person-detection overlays.
+- Browse people, visits, dwell-time summaries, and sampled tracks; jump from a person or result to a point in the video.
+- Search a processed video by text description or reference image, with visit and dwell-time filters.
+- View single-video identity profiles using face, body, or hybrid evidence.
+- Search identity candidates across completed videos, inspect appearance comparisons, and manually confirm or reject candidates.
+- Monitor one, two, or four video feeds in the workspace.
+- Switch between Day and Night themes; the selected theme is saved in the browser.
 
-Search and re-identification results are similarity matches within a processed video; they are not verified real-world identities.
+## Project layout
 
-## Project structure
-
-- `backend/` - FastAPI API, video pipeline, tracking, embeddings, search, and SQLite models.
-- `frontend/` - React + Vite + Tailwind CSS web interface.
-- `storage/` - local runtime data (uploads, crops, indexes, DB, models); created at runtime and ignored by git.
-- `graphify-out/` - generated knowledge-graph artifacts (not application runtime data).
+- `backend/` - FastAPI application, video processing, tracking, identity and cross-video search, database models, and migrations.
+- `frontend/` - React, TypeScript, and Vite web application.
+- `frontend/public/regnox-logo.png` - Regnox application logo and favicon source.
+- `storage/` - Local database and runtime data. The backend creates this directory as needed.
 
 ## Technology
 
 | Area | Technologies |
 | --- | --- |
-| Frontend | React 19, TypeScript, Vite 8, Tailwind CSS 4 |
+| Web app | React 19, TypeScript, Vite 8, Tailwind CSS 4 |
 | API | Python, FastAPI, Pydantic, Uvicorn |
-| Persistence | SQLAlchemy and SQLite |
-| Video and vision | OpenCV, PyTorch, Ultralytics YOLO, BoT-SORT tracking, OSNet re-identification |
-| Embeddings and search | OpenCLIP and FAISS |
+| Database | SQLAlchemy and SQLite |
+| Video and tracking | FFmpeg, OpenCV, Ultralytics YOLO, BoxMOT/BoT-SORT |
+| Search and identity | OpenCLIP, FAISS, face and body appearance embeddings |
 
-## Prerequisites
+## Requirements
 
-- Python 3.10+ (for the backend)
-- Node.js + npm (for the frontend)
-- FFmpeg with `libx264` and AAC encoders available on `PATH` (set `FFMPEG_BIN` to override)
+- Python 3.10 or later.
+- Node.js and npm.
+- FFmpeg available on `PATH`, with the `libx264` video encoder and AAC audio encoder.
+- For GPU inference, a compatible PyTorch/CUDA installation. CPU inference is also supported.
 
-The backend creates its local database and storage directories under `storage/`. Uploaded videos, generated crops, indexes, model files, and database files are runtime data and should not be committed to source control.
+The default detector is `yolo26m.pt`. The available choices are `yolo26n.pt`, `yolo26s.pt`, and `yolo26m.pt`. The default upload confidence threshold is `0.45`; the default Re-ID threshold is `0.75`.
 
-## Run locally (Windows / PowerShell)
+## Run locally on Windows
+
+Open separate PowerShell terminals for the backend and frontend. Replace `E:\HSIAT` below if the repository is in a different location.
 
 ### Backend
 
-Run Uvicorn as a single, non-reloading worker while video inference is active (inference is serialized and reloads can drop requests).
+The repository's bundled Python environment can be used from the backend directory:
 
 ```powershell
 cd E:\HSIAT\backend
 ..\HSIAT\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-If the bundled `HSIAT` environment is unavailable, create one from `backend/requirements.txt`:
+If that environment is unavailable, create a virtual environment and install the backend requirements:
 
 ```powershell
 cd E:\HSIAT\backend
@@ -57,19 +66,11 @@ py -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-The API listens on `http://127.0.0.1:8000` (`/api/health` for status, `/docs` for interactive API docs). GPU use depends on a compatible PyTorch/CUDA install; CPU also works.
+Keep Uvicorn to one worker while processing video. The backend uses in-process locks for model inference and job coordination. A server restart interrupts jobs that are queued or processing; those video jobs are marked failed and can be reprocessed from the UI. Running cross-video searches are marked interrupted and must be started again.
 
-For a database created before per-video person numbering was added, stop Uvicorn and run the migration once from `backend`:
-
-```powershell
-..\HSIAT\Scripts\python.exe migrate_db.py
-```
-
-The migration writes a backup under `storage/backups/`. Fresh databases use the current schema automatically.
+The API is available at `http://127.0.0.1:8000`. Check `http://127.0.0.1:8000/api/health` for service/device status and `http://127.0.0.1:8000/docs` for interactive API documentation.
 
 ### Frontend
-
-In a separate PowerShell terminal:
 
 ```powershell
 cd E:\HSIAT\frontend
@@ -77,35 +78,90 @@ npm install
 npm run dev -- --host 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8443/`. The dev server proxies `/api` and `/media` to `http://127.0.0.1:8000` (5 min timeout, JSON errors on upstream failure).
+Open `http://127.0.0.1:8443/`. The Vite server proxies `/api` and `/media` requests to the backend at `http://127.0.0.1:8000` by default. To verify a production build, run:
 
-- `VIGIL_API_TARGET` - change the backend the Vite proxy targets.
-- `VITE_API_BASE` - optional direct API base URL (bypasses the same-origin proxy).
+```powershell
+npm run build
+```
 
-Every uploaded job is listed separately in Projects, including uploads that share a name and file size.
+## Configuration
+
+| Variable | Used by | Default | Purpose |
+| --- | --- | --- | --- |
+| `FFMPEG_BIN` | Backend | `ffmpeg` | FFmpeg executable name or path. |
+| `FACE_DETECTOR` | Backend | `SCRFD` | Face detector selection: `SCRFD`, `YUNET`, or `RETINAFACE`. |
+| `FACE_DETECTOR_FALLBACK` | Backend | `YUNET` | Fallback face detector. |
+| `VIGIL_API_TARGET` | Vite | `http://127.0.0.1:8000` | Backend target for the `/api` and `/media` development proxies. This existing variable name is retained for compatibility. |
+| `VITE_API_BASE` | Frontend | Empty | Set a direct API base URL to bypass the Vite proxy; normally leave it unset during local development. |
+| `PORT` | Vite | `8443` | Frontend development and preview server port. |
+
+The Vite proxy allows up to five minutes for requests. It returns HTTP 502 when the backend cannot be reached.
+
+## Defaults and matching thresholds
+
+- Uploads default to `yolo26m.pt`, confidence `0.45`, and Re-ID threshold `0.75`. The API accepts confidence values from `0.05` to `1.0` and Re-ID thresholds from `0.1` to `1.0`.
+- The Cross-Video Search UI starts with `top_k=10`, `min_confidence=0.70`, and excludes the source video. The API defaults are `top_k=50`, `min_confidence=0.0`, and source-video exclusion enabled when those fields are omitted.
+- Server-side cross-video decision defaults are configured in `backend/config.py`: face match/strong/conflict thresholds are `0.50`/`0.62`/`0.34`; body match/support/ambiguous-low thresholds are `0.90`/`0.78`/`0.84`.
+
+These are matching and filtering thresholds, not probabilities that a candidate is a verified person.
 
 ## API overview
 
-- `GET /api/health` - service and device status.
-- `GET /api/videos`, `POST /api/videos/upload` - list and upload video jobs.
-- `GET /api/videos/{video_id}/status`, `/preview` - processing status and browser-preview video.
-- `POST /api/videos/{video_id}/reprocess` - re-run processing for a job.
-- `GET /api/videos/{video_id}/people`, `/tracks`, `/frames/{frame_idx}/boxes` - indexed results.
-- `POST /api/videos/{video_id}/search/image`, `/search/text` - search within an indexed video.
-- `POST /api/videos/{video_id}/identities/build`, `GET /api/videos/{video_id}/identities...` - identity profiles/appearances for a video.
-- `GET/POST /api/cross-video/...` - cross-video search targets, index, searches, and candidate review.
-- `GET /media/...` - locally stored uploads and generated crops.
+The full schemas and parameter details are available from `/docs`.
 
-See `http://127.0.0.1:8000/docs` for the full request/response schema.
+### Video processing
 
-## Responsible use and data policy
+- `GET /api/health` - API and device status.
+- `GET /api/videos` - List video jobs.
+- `POST /api/videos/upload` - Upload and queue a video.
+- `GET /api/videos/{video_id}/status` - Processing status and summary.
+- `GET /api/videos/{video_id}/preview` - Browser-compatible MP4 preview.
+- `POST /api/videos/{video_id}/reprocess` - Reprocess an existing upload.
+- `GET /api/videos/{video_id}/people` - People, visits, and dwell-time data.
+- `GET /api/videos/{video_id}/tracks` - Sampled tracks.
+- `GET /api/videos/{video_id}/frames/{frame_idx}/boxes` - Detection boxes for a frame.
+- `POST /api/videos/{video_id}/search/image` and `POST /api/videos/{video_id}/search/text` - Search within one video.
 
-This section is deployment guidance, not a legal policy or a claim of regulatory compliance.
+### Identity profiles
 
-- Use the system only with footage you are authorized to process. Provide appropriate notice and establish a lawful basis before collecting or analyzing footage.
-- Treat video, person crops, appearance descriptions, embeddings, and visit records as sensitive personal data. Minimize collection, restrict access, secure backups, and define and enforce a retention and deletion schedule.
-- Treat detections, similarity scores, and descriptions as fallible estimates. Require human review; do not use them as proof of identity or as the sole basis for consequential decisions.
-- The current API has no authentication or role-based access controls and permits requests from any CORS origin. Keep it bound to localhost for development. Do not expose it to a network or the public internet without adding and testing appropriate authentication, authorization, transport security, and operational safeguards.
-- Review the licenses and usage terms for model weights and third-party dependencies before deployment or redistribution.
+- `POST /api/videos/{video_id}/identities/build` - Build or rebuild profiles.
+- `GET /api/videos/{video_id}/identities` - List profiles.
+- `GET /api/videos/{video_id}/identities/{identity_id}` - Profile details.
+- `GET /api/videos/{video_id}/identities/{identity_id}/tracks` and `/appearances` - Profile tracks and appearances.
 
-No project license is specified in this repository. Check applicable laws, organizational requirements, dependency licenses, and model terms before using or distributing the project.
+### Cross-video search
+
+- `GET /api/cross-video/targets` - List searchable profiles.
+- `GET /api/cross-video/index/status` and `POST /api/cross-video/index/rebuild` - Inspect or rebuild the cross-video index.
+- `POST /api/cross-video/search` - Start a search; returns HTTP 202 with a search ID.
+- `GET /api/cross-video/search/{search_id}` and `GET /api/cross-video/search/{search_id}/results` - Check progress and retrieve candidates.
+- `POST /api/cross-video/search/{search_id}/cancel` - Request cancellation.
+- `GET /api/cross-video/candidates/{candidate_id}` - Retrieve candidate and appearance details.
+- `GET /api/cross-video/identities/{identity_id}/candidates` - List candidates associated with a profile.
+- `POST /api/cross-video/candidates/{candidate_id}/review` - Mark a candidate confirmed, rejected, or unreviewed.
+
+Generated media is served from `/media/`.
+
+## Database and runtime data
+
+The backend stores its SQLite database, uploaded and normalized videos, generated crops, indexes, and model files under `storage/`. Keep this directory backed up separately from source code; it may contain sensitive footage and derived data.
+
+The application creates tables for a new database and adds missing cross-video tables at startup. If upgrading a database from before identity profiles and per-video person numbering were introduced, stop the backend and run the full migration once from `backend/`:
+
+```powershell
+..\HSIAT\Scripts\python.exe migrate_db.py
+```
+
+Use the virtual-environment Python instead if you installed dependencies there. The migration writes a backup under `storage/backups/`. Keep a separate backup of `storage/` before upgrading an existing database.
+
+## Responsible use and security
+
+This guidance is not legal advice or a claim of regulatory compliance.
+
+- Process only footage you are authorized to use, and provide any required notice.
+- Treat video, crops, appearance descriptions, embeddings, and visit records as sensitive personal data. Restrict access and define retention and deletion procedures.
+- Review detections and similarity candidates manually. Do not treat them as proof of identity or use them as the sole basis for consequential decisions.
+- The API has no authentication or role-based access controls and permits requests from any CORS origin. Keep the development backend bound to localhost. Do not expose it to a network or the public internet without adding and testing appropriate security controls.
+- Review dependency and model-weight licenses and usage terms before deployment or redistribution.
+
+No project license is specified in this repository. Check applicable laws, organizational requirements, dependency licenses, and model terms before using or distributing Regnox.
