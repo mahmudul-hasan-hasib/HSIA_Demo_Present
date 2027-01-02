@@ -11,6 +11,13 @@ VigilAI is a local CCTV video analytics application for reviewing uploaded foota
 
 Search and re-identification results are similarity matches within a processed video; they are not verified real-world identities.
 
+## Project structure
+
+- `backend/` - FastAPI API, video pipeline, tracking, embeddings, search, and SQLite models.
+- `frontend/` - React + Vite + Tailwind CSS web interface.
+- `storage/` - local runtime data (uploads, crops, indexes, DB, models); created at runtime and ignored by git.
+- `graphify-out/` - generated knowledge-graph artifacts (not application runtime data).
+
 ## Technology
 
 | Area | Technologies |
@@ -21,31 +28,36 @@ Search and re-identification results are similarity matches within a processed v
 | Video and vision | OpenCV, PyTorch, Ultralytics YOLO, BoT-SORT tracking, OSNet re-identification |
 | Embeddings and search | OpenCLIP and FAISS |
 
-FFmpeg with the `libx264` and AAC encoders must be installed and available on `PATH`. Uploaded videos are normalized to H.264/AAC MP4 for browser playback and analysis. Set `FFMPEG_BIN` if FFmpeg is installed at a non-default path.
+## Prerequisites
+
+- Python 3.10+ (for the backend)
+- Node.js + npm (for the frontend)
+- FFmpeg with `libx264` and AAC encoders available on `PATH` (set `FFMPEG_BIN` to override)
 
 The backend creates its local database and storage directories under `storage/`. Uploaded videos, generated crops, indexes, model files, and database files are runtime data and should not be committed to source control.
 
-## Run locally on Windows
+## Run locally (Windows / PowerShell)
 
 ### Backend
 
-Run Uvicorn as a single, non-reloading worker while video inference is active. In PowerShell:
+Run Uvicorn as a single, non-reloading worker while video inference is active (inference is serialized and reloads can drop requests).
 
 ```powershell
 cd E:\HSIAT\backend
 ..\HSIAT\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-This avoids reload-triggered request drops and serializes heavy inference in one process. If the bundled `HSIAT` environment is unavailable, create a supported environment from `backend` and use its Python executable for the same Uvicorn command:
+If the bundled `HSIAT` environment is unavailable, create one from `backend/requirements.txt`:
 
 ```powershell
+cd E:\HSIAT\backend
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-The API listens on `http://127.0.0.1:8000`; check `/api/health` and `/docs` for backend status and interactive API documentation. GPU use depends on a compatible PyTorch/CUDA installation; processing can also run on CPU.
+The API listens on `http://127.0.0.1:8000` (`/api/health` for status, `/docs` for interactive API docs). GPU use depends on a compatible PyTorch/CUDA install; CPU also works.
 
 For a database created before per-video person numbering was added, stop Uvicorn and run the migration once from `backend`:
 
@@ -65,18 +77,26 @@ npm install
 npm run dev -- --host 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8443/`. API and media requests use the Vite proxy to reach `http://127.0.0.1:8000`; proxy timeouts are five minutes and upstream failures return JSON. To target a different backend, set `VIGIL_API_TARGET` before starting Vite. `VITE_API_BASE` can optionally override the same-origin proxy with a direct API URL.
+Open `http://127.0.0.1:8443/`. The dev server proxies `/api` and `/media` to `http://127.0.0.1:8000` (5 min timeout, JSON errors on upstream failure).
+
+- `VIGIL_API_TARGET` - change the backend the Vite proxy targets.
+- `VITE_API_BASE` - optional direct API base URL (bypasses the same-origin proxy).
 
 Every uploaded job is listed separately in Projects, including uploads that share a name and file size.
 
 ## API overview
 
-- `GET /api/health` — service and device status.
-- `GET /api/videos` and `POST /api/videos/upload` — list and upload video jobs.
-- `GET /api/videos/{video_id}/status` — processing status.
-- `GET /api/videos/{video_id}/people`, `/tracks`, and `/frames/{frame_idx}/boxes` — indexed results.
-- `POST /api/videos/{video_id}/search/image` and `/search/text` — search within an indexed video.
-- `GET /media/...` — locally stored uploads and generated crops.
+- `GET /api/health` - service and device status.
+- `GET /api/videos`, `POST /api/videos/upload` - list and upload video jobs.
+- `GET /api/videos/{video_id}/status`, `/preview` - processing status and browser-preview video.
+- `POST /api/videos/{video_id}/reprocess` - re-run processing for a job.
+- `GET /api/videos/{video_id}/people`, `/tracks`, `/frames/{frame_idx}/boxes` - indexed results.
+- `POST /api/videos/{video_id}/search/image`, `/search/text` - search within an indexed video.
+- `POST /api/videos/{video_id}/identities/build`, `GET /api/videos/{video_id}/identities...` - identity profiles/appearances for a video.
+- `GET/POST /api/cross-video/...` - cross-video search targets, index, searches, and candidate review.
+- `GET /media/...` - locally stored uploads and generated crops.
+
+See `http://127.0.0.1:8000/docs` for the full request/response schema.
 
 ## Responsible use and data policy
 
